@@ -25,7 +25,7 @@ async function create(req, res) {
     actingUserId: req.auth.userId,
     payload: req.body ?? {},
   });
-  res.status(201).json({ data, message: 'Stock transfer dispatched — stock moves when the destination receives it' });
+  res.status(201).json({ data, message: 'Stock transfer dispatched — the stock has left the sending site and is in transit' });
 }
 
 async function receive(req, res) {
@@ -34,8 +34,19 @@ async function receive(req, res) {
     auth: req.auth,
     actingUserId: req.auth.userId,
     id: req.params.id,
+    payload: req.body ?? {},
   });
-  res.status(200).json({ data, message: 'Stock transfer received — source and destination stock have been updated' });
+  res.status(200).json({ data, message: 'Stock transfer received — the stock is now at the receiving site' });
 }
 
-module.exports = { list, get, create, receive };
+async function cancel(req, res) {
+  const data = await stockTransferService.cancelStockTransfer({
+    tenantId: req.auth.tenantId,
+    auth: req.auth,
+    actingUserId: req.auth.userId,
+    id: req.params.id,
+  });
+  res.status(200).json({ data, message: 'Stock transfer cancelled — the stock is back at the sending site' });
+}
+
+module.exports = { list, get, create, receive, cancel };

@@ -55,7 +55,7 @@ StockBalance.init(
       defaultValue: 0,
     },
     averageUnitCost: {
-      type: DataTypes.DECIMAL(14, 2),
+      type: DataTypes.DECIMAL(14, 4),
       allowNull: false,
       defaultValue: 0,
     },

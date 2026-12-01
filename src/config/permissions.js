@@ -46,15 +46,16 @@ const PERMISSIONS = Object.freeze({
   BATTERY: Object.freeze({ ...standardModule, SCRAP: SITE_STAFF, EDIT_DETAILS: ADMIN_ONLY }),
   FUEL: standardModule,
   ADBLUE: standardModule,
-  // Centring Inventory works like the Inventory module, site by site. The Admin sets up the catalog, moves stock
-  // between sites and deletes entries; site staff buy into, issue from and adjust their own sites' stock. Prices,
-  // values and reports are for the Admin and Site Managers.
+  // Centring Inventory, site by site. The Admin sets up the catalog and deletes entries. Site staff buy into their own
+  // sites, dispatch from them, receive what is dispatched to them (and mark missing material found), scrap and adjust
+  // their stock. Prices, values and reports are for the Admin and Site Managers.
   CENTRING: Object.freeze({
     READ: EVERYONE,
     MANAGE_CATALOG: ADMIN_ONLY,
     PURCHASE: EVERYONE,
-    ISSUE: EVERYONE,
-    TRANSFER: ADMIN_ONLY,
+    DISPATCH: EVERYONE,
+    RECEIVE: EVERYONE,
+    SCRAP: EVERYONE,
     ADJUST: EVERYONE,
     DELETE: ADMIN_ONLY,
     VIEW_COST: [ROLES.ADMIN, ROLES.SITE_MANAGER],
@@ -96,7 +97,8 @@ const PERMISSIONS = Object.freeze({
     RECEIVE: SITE_STAFF,
     CANCEL: ADMIN_ONLY,
   }),
-  FUEL_STOCK: Object.freeze({ READ: SITE_STAFF }),
+  // ADJUST: set a site's fuel stock to what a dip test measured.
+  FUEL_STOCK: Object.freeze({ READ: SITE_STAFF, ADJUST: SITE_STAFF }),
 
   REPORTS: Object.freeze({
     VIEW: EVERYONE,
@@ -145,6 +147,7 @@ const ACTION_LABELS = Object.freeze({
   PRINT: 'Print',
   EXPORT: 'Export',
   TRANSFER: 'Transfer',
+  DISPATCH: 'Dispatch',
   MANAGE_CATALOG: 'Manage catalog',
   PURCHASE: 'Purchase',
   ISSUE: 'Issue',

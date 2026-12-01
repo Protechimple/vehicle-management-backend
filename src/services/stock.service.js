@@ -6,6 +6,7 @@ const { requireIdFilter } = require('../utils/validation');
 const { buildListResponse } = require('../utils/listResponse');
 const { scopeToSite, siteFilterIds, siteCondition } = require('./siteAccess');
 const { costSummaryForBalances, keyOf } = require('./stockBatch.service');
+const { ledgerValues } = require('./inventoryTransaction.service');
 const { assetKey, loadAssetDetails } = require('./assetDetails.service');
 const { assetRefsMatchingNumber } = require('./assetIdentifier.service');
 
@@ -60,10 +61,13 @@ async function listStockBalances({ tenantId, auth, query }) {
     ],
   });
 
-  const costs = await costSummaryForBalances(tenantId, rows);
+  const [costs, values] = await Promise.all([costSummaryForBalances(tenantId, rows), ledgerValues(tenantId, rows.map((r) => ({ siteId: r.siteId, itemId: r.itemId })))]);
   const data = rows.map((row) => {
     const cost = costs.get(keyOf(row)) ?? { batches: [], stockValue: 0, latestUnitCost: null, previousUnitCost: null };
-    return { ...toPublicBalance(row), ...cost };
+    // The value shown is the ledger's, the same figure the Stock Register closes with; the batches show what it is made of.
+    const stockValue = values.get(keyOf(row)) ?? 0;
+    const quantity = Number(row.quantityOnHand);
+    return { ...toPublicBalance(row), ...cost, stockValue, averageUnitCost: quantity > 0 ? Math.round((stockValue / quantity) * 10000) / 10000 : 0 };
   });
 
   return buildListResponse(data, { page, limit, total: count });

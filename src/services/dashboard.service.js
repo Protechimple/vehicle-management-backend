@@ -4,20 +4,10 @@ const { sequelize } = require('../models');
 const { siteFilterIds, siteSqlClause } = require('./siteAccess');
 const { can } = require('../config/permissions');
 const { todayDateOnly, roundMoney, roundQuantity } = require('./fuelCommon');
+const { readMonthRange, addMonths, monthsBetween, startOf } = require('./monthRange');
 
+// The cost chart shows at least this many months: a shorter period is shown with the months before it for context.
 const TREND_MONTHS = 6;
-
-function pad(n) {
-  return String(n).padStart(2, '0');
-}
-
-function dateOnly(date) {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
-function monthKey(date) {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}`;
-}
 
 function query(sql, replacements) {
   return sequelize.query(sql, { replacements, type: QueryTypes.SELECT });
@@ -55,12 +45,19 @@ async function fleetSummary(tenantId, siteClause, replacements) {
   };
 }
 
-async function monthlyTrend(tenantId, siteClause, replacements, now) {
-  const first = new Date(now.getFullYear(), now.getMonth() - (TREND_MONTHS - 1), 1);
-  const months = Array.from({ length: TREND_MONTHS }, (_, i) => monthKey(new Date(first.getFullYear(), first.getMonth() + i, 1)));
+// Month by month costs for the chart: the period's months, or the TREND_MONTHS months ending with it when it is shorter.
+function chartMonths(range) {
+  return range.months.length >= TREND_MONTHS ? range.months : monthsBetween(addMonths(range.to, -(TREND_MONTHS - 1)), range.to);
+}
+
+async function monthlyTrend(tenantId, siteClause, replacements, range) {
+  const now = new Date();
+  const months = chartMonths(range);
+  const first = startOf(months[0]);
+  const end = startOf(addMonths(range.to, 1));
   const offsetMinutes = -now.getTimezoneOffset();
-  const dateRange = { ...replacements, fromDate: dateOnly(first), today: dateOnly(now) };
-  const timeRange = { ...replacements, offsetMinutes, fromAt: first, nowAt: now };
+  const dateRange = { ...replacements, fromDate: `${months[0]}-01`, today: range.toDate };
+  const timeRange = { ...replacements, offsetMinutes, fromAt: first, nowAt: end < now ? new Date(end.getTime() - 1) : now };
   const localMonth = (column) => `DATE_FORMAT(DATE_ADD(${column}, INTERVAL :offsetMinutes MINUTE), '%Y-%m')`;
 
   const [fuelUsed, fuelBought, inventory, issues] = await Promise.all([
@@ -158,31 +155,26 @@ function scopeOf(siteIds) {
 async function getSummary({ tenantId, auth, query }) {
   const { siteIds, replacements, siteClause } = requestedSiteScope(tenantId, auth, query);
 
-  const now = new Date();
-  const today = todayDateOnly();
-
-  const [fleet, monthly] = await Promise.all([
-    fleetSummary(tenantId, siteClause, replacements),
-    monthlyTrend(tenantId, siteClause, replacements, now),
-  ]);
-
   return {
-    generatedAt: now.toISOString(),
-    period: { today },
+    generatedAt: new Date().toISOString(),
+    period: { today: todayDateOnly() },
     scope: scopeOf(siteIds),
     visible: visibility(auth),
-    fleet,
-    monthly: monthly.map((m) => redactMonth(m, visibility(auth))),
+    fleet: await fleetSummary(tenantId, siteClause, replacements),
   };
 }
 
+// Costs month by month for the Dashboard's period (?from=YYYY-MM&to=YYYY-MM): `monthly` is what the chart shows, and
+// `range` the months the period covers within it.
 async function getMonthlyCost({ tenantId, auth, query }) {
+  const range = readMonthRange(query);
   const { siteIds, replacements, siteClause } = requestedSiteScope(tenantId, auth, query);
 
   return {
     scope: scopeOf(siteIds),
     visible: visibility(auth),
-    monthly: (await monthlyTrend(tenantId, siteClause, replacements, new Date())).map((m) => redactMonth(m, visibility(auth))),
+    range: { from: range.from, to: range.to },
+    monthly: (await monthlyTrend(tenantId, siteClause, replacements, range)).map((m) => redactMonth(m, visibility(auth))),
   };
 }
 

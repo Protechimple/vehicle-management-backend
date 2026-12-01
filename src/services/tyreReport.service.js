@@ -1,10 +1,11 @@
 const { Op } = require('sequelize');
 
-const { Tyre, TyreEvent, TyreAssetLayout, TyrePurchase, TyrePurchaseItem, TyreType } = require('../models');
+const { Tyre, TyreEvent, TyreAssetLayout, TyrePurchase, TyrePurchaseItem, TyreType, TyreTransfer } = require('../models');
 const AppError = require('../utils/AppError');
 const { parseEnumFilter } = require('../utils/queryOptions');
 const { optionalDateFilter, roundMoney, siteNamesById } = require('./fuelCommon');
 const { siteFilter, assetsByKey, assetSummary } = require('./tyreCommon');
+const { siteFilterIds } = require('./siteAccess');
 
 function readRange(query) {
   const dateFrom = optionalDateFilter(query.dateFrom, 'From date');
@@ -87,23 +88,56 @@ async function assetReport({ tenantId, auth, query }) {
   };
 }
 
+// Tyres moved between sites in the period, at what they cost: in = arrived at the site(s) asked for, out = left them.
+// For every site together the two are equal; for one site they show the tyre value it gained or gave away.
+async function transfersInPeriod(tenantId, siteIds, range) {
+  const events = await TyreEvent.findAll({ where: { tenantId, eventType: 'transferred', ...dateRange('eventDate', range) }, attributes: ['tyreId', 'transferId'] });
+  if (events.length === 0) return { transfersIn: { tyres: 0, value: 0 }, transfersOut: { tyres: 0, value: 0 } };
+  const [transfers, moved] = await Promise.all([
+    TyreTransfer.findAll({ where: { tenantId, id: [...new Set(events.map((e) => e.transferId))] }, attributes: ['id', 'fromSiteId', 'toSiteId'] }),
+    Tyre.findAll({ where: { tenantId, id: [...new Set(events.map((e) => e.tyreId))] }, attributes: ['id', 'purchaseCost'] }),
+  ]);
+  const transferById = new Map(transfers.map((t) => [t.id, t]));
+  const costOf = new Map(moved.map((t) => [t.id, Number(t.purchaseCost)]));
+  const covers = (id) => !siteIds || siteIds.some((s) => Number(s) === Number(id));
+  const result = { transfersIn: { tyres: 0, value: 0 }, transfersOut: { tyres: 0, value: 0 } };
+  for (const e of events) {
+    const t = transferById.get(e.transferId);
+    if (!t) continue;
+    if (covers(t.toSiteId)) {
+      result.transfersIn.tyres += 1;
+      result.transfersIn.value = roundMoney(result.transfersIn.value + (costOf.get(e.tyreId) ?? 0));
+    }
+    if (covers(t.fromSiteId)) {
+      result.transfersOut.tyres += 1;
+      result.transfersOut.value = roundMoney(result.transfersOut.value + (costOf.get(e.tyreId) ?? 0));
+    }
+  }
+  return result;
+}
+
 // Where the tyre money went in the period, and what is in the stores now.
 async function costReport({ tenantId, auth, query }) {
   const range = readRange(query);
   const siteId = siteFilter(auth, query);
   const siteWhere = siteId ? { siteId } : {};
 
-  const [purchases, events, tyres] = await Promise.all([
+  const [purchases, events, tyres, transfers] = await Promise.all([
     TyrePurchase.findAll({ where: { tenantId, status: 'active', ...siteWhere, ...dateRange('purchaseDate', range) } }),
     TyreEvent.findAll({ where: { tenantId, eventType: ['added_spare', 'puncture', 'remould_back', 'scrapped'], ...siteWhere, ...dateRange('eventDate', range) } }),
     Tyre.findAll({ where: { tenantId, ...siteWhere } }),
+    transfersInPeriod(tenantId, siteFilterIds(auth, query.siteId), range),
   ]);
   const items = purchases.length ? await TyrePurchaseItem.findAll({ where: { tenantId, purchaseId: purchases.map((p) => p.id) } }) : [];
-  const tyreById = new Map(tyres.map((t) => [t.id, t]));
+  // The tyres behind the period's repairs and scraps, wherever they are now: a tyre repaired here and later moved to
+  // another site still counts here.
+  const eventTyreIds = [...new Set(events.map((e) => e.tyreId))].filter((id) => !tyres.some((t) => t.id === id));
+  const movedAway = eventTyreIds.length ? await Tyre.findAll({ where: { tenantId, id: eventTyreIds } }) : [];
+  const tyreById = new Map([...tyres, ...movedAway].map((t) => [t.id, t]));
   const byKind = (type) => events.filter((e) => e.eventType === type);
   const scrapped = byKind('scrapped');
 
-  const typeIds = [...new Set([...items.map((i) => i.tyreTypeId), ...tyres.map((t) => t.tyreTypeId)])];
+  const typeIds = [...new Set([...items.map((i) => i.tyreTypeId), ...tyres.map((t) => t.tyreTypeId), ...movedAway.map((t) => t.tyreTypeId)])];
   const types = typeIds.length ? await TyreType.findAll({ where: { tenantId, id: typeIds } }) : [];
   const byType = new Map(
     types.map((t) => [t.id, { tyreTypeId: t.id, tyreTypeLabel: t.label, tyreSize: t.size, bought: 0, purchaseCost: 0, newStore: 0, spareStore: 0, fitted: 0, scrapped: 0, repairCost: 0 }])
@@ -161,6 +195,8 @@ async function costReport({ tenantId, auth, query }) {
       spareStore: inStatus('spare').length,
       fitted: inStatus('fitted').length,
       atRemould: inStatus('remould').length,
+      transfersIn: transfers.transfersIn,
+      transfersOut: transfers.transfersOut,
     },
     byType: [...byType.values()]
       .filter((r) => r.bought || r.newStore || r.spareStore || r.fitted || r.scrapped || r.repairCost)

@@ -1,29 +1,32 @@
 const { Op, Transaction, QueryTypes } = require('sequelize');
 
-const { sequelize, CentringCategory, CentringSubCategory, CentringSupplier, CentringItem, CentringEntry, CentringEntryLine, Site, User } = require('../models');
+const { sequelize, CentringCategory, CentringSubCategory, CentringSupplier, CentringItem, CentringEntry, CentringEntryLine, Site, User, Vehicle } = require('../models');
 const AppError = require('../utils/AppError');
 const { requireText, optionalText, requireNumber, optionalNumber } = require('../utils/validation');
 const { parseListQuery, parseEnumFilter, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
-const { recordArchive, recordCreate } = require('./audit.service');
+const { recordArchive, recordCreate, recordUpdate } = require('./audit.service');
 const { nextSequentialCode } = require('./codeGenerator');
 const { roundQuantity, roundMoney, roundUnitCost, requireBusinessDate, optionalDateFilter, siteNamesById } = require('./fuelCommon');
 const { ownSiteFor, allowedSiteIds } = require('./siteAccess');
 const { can } = require('../config/permissions');
-const { canSeeSite, readSite, siteFilter, stockRows, stockAt, itemValues, averageRate, shareOfValue, valueOut } = require('./centringStock');
+const { LEGS_SQL, canSeeSite, readSite, siteFilter, stockRows, incomingRows, holdingsAt, stockAt, lastRatesAt, averageRate, valueOut } = require('./centringStock');
 
-// Centring Inventory, site by site, like the Inventory module:
+// Centring Inventory, site by site. Material is bought into a site, used there, carried to the next site and used again,
+// until it is scrapped:
 //   purchase   — bought from a supplier into a site
-//   issue      — taken out of a site's stock for a purpose
-//   transfer   — moved from one site to another
-//   adjustment — lost, damaged, scrapped, or a stock count, at a site
+//   dispatch   — sent from one site to another by vehicle. It leaves the sending site at once and is in transit until
+//                the receiving site counts what arrived; only that is added there, and the rest is missing. Missing
+//                material that turns up later is added to the receiving site by a "Found" adjustment.
+//   scrap      — damaged or worn-out material taken out of a site's stock, with what it is worth as scrap
+//   adjustment — lost at a site, or a stock count that corrects a site's stock
 
 const MAX_LINES = 200;
 const MAX_QUANTITY = 10000000;
 const MAX_PRICE = 10000000;
 
-const ACTION_FOR = { purchase: 'PURCHASE', issue: 'ISSUE', transfer: 'TRANSFER', adjustment: 'ADJUST' };
-const TYPE_LABEL = { purchase: 'Purchase', issue: 'Issue', transfer: 'Transfer', adjustment: 'Adjustment' };
+const ACTION_FOR = { purchase: 'PURCHASE', dispatch: 'DISPATCH', scrap: 'SCRAP', adjustment: 'ADJUST' };
+const TYPE_LABEL = { purchase: 'Purchase', dispatch: 'Dispatch', scrap: 'Scrap', adjustment: 'Adjustment' };
 
 const seesCost = (auth) => can(auth, 'CENTRING', 'VIEW_COST');
 
@@ -41,18 +44,29 @@ function siteName(names, id) {
   return names.get(Number(id)) ?? 'Unknown site';
 }
 
+const num = (value) => (value == null ? 0 : Number(value));
+
+// The share of `amount` that `part` of `whole` carries; all of it when the part is the whole.
+function shareOf(amount, part, whole) {
+  if (!(whole > 0)) return 0;
+  if (roundQuantity(whole - part) <= 0) return roundMoney(amount);
+  return roundMoney((amount * part) / whole);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
-// The sites a user picks from: their own, or every active site for the Admin. A transfer may go to any active site.
+// The sites a user picks from: their own, or every active site for the Admin. A dispatch may go to any active site.
 
 async function getSites({ tenantId, auth }) {
   const own = allowedSiteIds(auth);
   const sites = await Site.findAll({ where: { tenantId, status: 'active' }, attributes: ['id', 'name'], order: [['name', 'ASC']] });
   const all = sites.map((s) => ({ id: s.id, name: s.name }));
-  return { own: own ? all.filter((s) => own.map(Number).includes(s.id)) : all, all: can(auth, 'CENTRING', 'TRANSFER') ? all : [] };
+  return { own: own ? all.filter((s) => own.map(Number).includes(s.id)) : all, all: can(auth, 'CENTRING', 'DISPATCH') ? all : [] };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Stock: item by item, how much is at each site, and (for those who see costs) its value.
+// Stock: item by item, how much is at each site, how much is on its way there, and (for those who see costs) the value
+// held. Each site's value and rate are its own: what it paid, less what left it, plus what reached it at the sending
+// site's rate.
 
 const itemInclude = [
   { model: CentringCategory, as: 'category', attributes: ['id', 'categoryName'] },
@@ -62,7 +76,18 @@ const itemInclude = [
 async function getStock({ tenantId, auth, query }) {
   const siteIds = siteFilter(auth, query.siteId);
   const withCost = seesCost(auth);
-  const rows = (await stockRows(tenantId, { siteIds })).filter((r) => r.quantity !== 0);
+  const [held, incoming] = await Promise.all([stockRows(tenantId, { siteIds }), incomingRows(tenantId, { siteIds })]);
+
+  // One record per site and item, holding what is there and what is coming.
+  const bySiteItem = new Map();
+  const at = (siteId, itemId) => {
+    const key = `${siteId}:${itemId}`;
+    if (!bySiteItem.has(key)) bySiteItem.set(key, { siteId, itemId, quantity: 0, value: 0, incoming: 0 });
+    return bySiteItem.get(key);
+  };
+  for (const r of held) if (r.quantity !== 0) Object.assign(at(r.siteId, r.itemId), { quantity: r.quantity, value: r.value });
+  for (const r of incoming) at(r.siteId, r.itemId).incoming = r.quantity;
+  const rows = [...bySiteItem.values()];
   if (rows.length === 0) return { items: [], ...(withCost ? { totalValue: 0 } : {}) };
 
   const itemWhere = { tenantId, id: [...new Set(rows.map((r) => r.itemId))] };
@@ -71,10 +96,9 @@ async function getStock({ tenantId, auth, query }) {
   const search = typeof query.search === 'string' ? query.search.trim() : '';
   if (search) itemWhere.itemName = { [Op.like]: containsPattern(search) };
 
-  const [items, names, values] = await Promise.all([
+  const [items, names] = await Promise.all([
     CentringItem.findAll({ where: itemWhere, include: itemInclude, order: [['itemName', 'ASC']] }),
     siteNamesById(tenantId, rows.map((r) => r.siteId)),
-    withCost ? itemValues(tenantId, itemWhere.id) : null,
   ]);
 
   const byItem = new Map();
@@ -83,12 +107,20 @@ async function getStock({ tenantId, auth, query }) {
   const result = items
     .map((item) => {
       const sites = (byItem.get(item.id) ?? [])
-        .map((r) => ({ siteId: r.siteId, siteName: siteName(names, r.siteId), quantity: r.quantity, ...(withCost ? { value: shareOfValue(r.quantity, values.get(item.id)) } : {}) }))
+        .map((r) => ({
+          siteId: r.siteId,
+          siteName: siteName(names, r.siteId),
+          quantity: r.quantity,
+          incoming: r.incoming,
+          ...(withCost ? { averageRate: averageRate(r), value: r.value } : {}),
+        }))
         .sort((a, b) => a.siteName.localeCompare(b.siteName));
       const quantity = roundQuantity(sites.reduce((sum, s) => sum + s.quantity, 0));
-      const base = { ...item.toPublicJSON(), quantity, sites };
+      const base = { ...item.toPublicJSON(), quantity, incoming: roundQuantity(sites.reduce((sum, s) => sum + s.incoming, 0)), sites };
       if (!withCost) return base;
-      return { ...base, averageRate: averageRate(values.get(item.id)), value: shareOfValue(quantity, values.get(item.id)) };
+      // The item's totals are the sum of its sites; its rate here is only that total's average, for display.
+      const value = roundMoney(sites.reduce((sum, s) => sum + s.value, 0));
+      return { ...base, averageRate: averageRate({ quantity, value }), value };
     })
     .sort(
       (a, b) =>
@@ -103,7 +135,7 @@ async function getStock({ tenantId, auth, query }) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Reading an entry
 
-function readLines(value, { label = 'quantity', priced = false, counted = false } = {}) {
+function readLines(value, { label = 'quantity', priced = false, counted = false, scrap = false } = {}) {
   if (!Array.isArray(value) || value.length === 0) throw AppError.badRequest('Add at least one item');
   if (value.length > MAX_LINES) throw AppError.badRequest(`An entry can list at most ${MAX_LINES} items`);
   const lines = value.map((line, index) => {
@@ -112,6 +144,18 @@ function readLines(value, { label = 'quantity', priced = false, counted = false 
     const quantity = roundQuantity(requireNumber(counted ? line?.countedQuantity : line?.quantity, `${name}: ${label}`, { min: 0 }));
     if (!counted && quantity <= 0) throw AppError.badRequest(`${name}: ${label} must be greater than 0`);
     if (quantity > MAX_QUANTITY) throw AppError.badRequest(`${name}: ${label} cannot be more than ${MAX_QUANTITY.toLocaleString('en-IN')}`);
+    if (counted) {
+      // A rate is asked for only when stock is found of an item that never came to this site, so it has no rate yet.
+      const rate = optionalNumber(line?.unitPrice, `${name}: rate`, { min: 0 });
+      if (rate != null && rate > MAX_PRICE) throw AppError.badRequest(`${name}: rate is too large`);
+      return { itemId, quantity, unitPrice: rate == null ? null : roundUnitCost(rate) };
+    }
+    if (scrap) {
+      // What this quantity is worth as scrap, in all — sold, or expected to be sold, for this much.
+      const scrapValue = roundMoney(requireNumber(line?.scrapValue, `${name}: scrap value`, { min: 0 }));
+      if (scrapValue > MAX_PRICE * 10) throw AppError.badRequest(`${name}: scrap value is too large`);
+      return { itemId, quantity, scrapValue };
+    }
     if (!priced) return { itemId, quantity };
     const unitPrice = roundUnitCost(requireNumber(line?.unitPrice, `${name}: unit price`, { min: 0 }));
     if (unitPrice > MAX_PRICE) throw AppError.badRequest(`${name}: unit price is too large`);
@@ -125,6 +169,18 @@ function readLines(value, { label = 'quantity', priced = false, counted = false 
 // The site an entry happens at. A user with one site always gets it; others must name one of theirs.
 function readOwnSite(auth, value, label = 'Site') {
   return ownSiteFor(auth, value) ?? readSite(value, label);
+}
+
+// The vehicle that carries a dispatch: one of the organization's vehicles, or the number of a hired one. Both optional.
+async function readVehicle(tenantId, payload) {
+  if (payload.vehicleId !== undefined && payload.vehicleId !== null && payload.vehicleId !== '') {
+    const vehicleId = readId(payload.vehicleId, 'Vehicle');
+    const vehicle = await Vehicle.findOne({ where: { tenantId, id: vehicleId }, attributes: ['id'] });
+    if (!vehicle) throw AppError.badRequest('Vehicle not found');
+    return { vehicleId, vehicleNumber: null };
+  }
+  const typed = optionalText(payload.vehicleNumber, 'Vehicle no.', { max: 32 });
+  return { vehicleId: null, vehicleNumber: typed ? typed.toUpperCase() : null };
 }
 
 // Turns a request into the entry to save: where it happens and what it moves.
@@ -149,23 +205,23 @@ async function readEntry(tenantId, auth, payload) {
     };
   }
 
-  if (entryType === 'issue') {
+  if (entryType === 'dispatch') {
+    const from = readSite(payload.fromSiteId, 'From site');
+    if (!canSeeSite(auth, from)) throw AppError.forbidden('You can only dispatch from your own sites');
+    const to = readSite(payload.toSiteId, 'To site');
+    if (to === from) throw AppError.badRequest('Choose a different site to dispatch to');
     return {
       ...common,
-      from: null,
-      to: readOwnSite(auth, payload.siteId),
-      purpose: requireText(payload.purpose, 'Purpose', { max: 255 }),
-      issuedTo: optionalText(payload.issuedTo, 'Issued to', { max: 150 }),
+      from,
+      to,
+      ...(await readVehicle(tenantId, payload)),
+      driverName: optionalText(payload.driverName, 'Driver', { max: 150 }),
       lines: readLines(payload.lines),
     };
   }
 
-  if (entryType === 'transfer') {
-    const from = readSite(payload.fromSiteId, 'From site');
-    if (!canSeeSite(auth, from)) throw AppError.forbidden('You can only transfer from your own sites');
-    const to = readSite(payload.toSiteId, 'To site');
-    if (to === from) throw AppError.badRequest('Choose a different site to transfer to');
-    return { ...common, from, to, lines: readLines(payload.lines) };
+  if (entryType === 'scrap') {
+    return { ...common, from: null, to: readOwnSite(auth, payload.siteId), lines: readLines(payload.lines, { scrap: true }) };
   }
 
   const reason = requireText(payload.reason, 'Reason', { max: 40 });
@@ -212,39 +268,58 @@ function assertEnough(lines, available, itemsById, place) {
   }
 }
 
-// The lines as saved, with their direction and value.
+// The lines as saved, with their direction and value. Everything is valued from the one site the material is at — the
+// site of a scrap or adjustment, or the site a dispatch leaves — never from another site's prices:
+//   purchase          — at its price incl. tax
+//   dispatch          — at the sending site's average rate; what arrives carries its share of that to the other site
+//   scrap, loss       — at that site's average rate (the last of it takes whatever value the site has left)
+//   stock found       — at that site's average rate; if it holds none, the rate it last came in at; if it never came
+//                       to this site, the rate entered on the count
 async function valueLines(tenantId, entry, itemsById, siteNames, transaction) {
   if (entry.entryType === 'purchase') {
     return entry.lines.map((l) => ({ ...l, direction: 'in', amount: roundMoney(l.quantity * l.unitPrice * (1 + l.taxPercent / 100)) }));
   }
 
-  const values = await itemValues(tenantId, entry.lines.map((l) => l.itemId), transaction);
   const source = entry.from ?? entry.to;
-  const available = await stockAt(tenantId, source, entry.lines.map((l) => l.itemId), transaction);
+  const place = siteNames.get(source) ?? 'this site';
+  const itemIds = entry.lines.map((l) => l.itemId);
+  const held = await holdingsAt(tenantId, source, itemIds, transaction);
+  const holdingOf = (itemId) => held.get(itemId) ?? { quantity: 0, value: 0 };
 
   // A count sets the stock to what was counted: the difference is added or taken away.
   if (entry.counted) {
     const lines = entry.lines
       .map((l) => {
-        const difference = roundQuantity(l.quantity - (available.get(l.itemId) ?? 0));
-        return { itemId: l.itemId, direction: difference < 0 ? 'out' : 'in', quantity: Math.abs(difference) };
+        const difference = roundQuantity(l.quantity - holdingOf(l.itemId).quantity);
+        return { itemId: l.itemId, direction: difference < 0 ? 'out' : 'in', quantity: Math.abs(difference), enteredRate: l.unitPrice };
       })
       .filter((l) => l.quantity > 0);
     if (lines.length === 0) throw AppError.badRequest('The counted quantities match the stock, so there is nothing to adjust.');
-    return lines.map((l) => {
-      const totals = values.get(l.itemId);
-      const amount = l.direction === 'out' ? valueOut(l.quantity, totals) : roundMoney(l.quantity * averageRate(totals));
+
+    const lastRates = await lastRatesAt(tenantId, source, lines.filter((l) => l.direction === 'in').map((l) => l.itemId), transaction);
+    return lines.map(({ enteredRate, ...l }) => {
+      const holding = holdingOf(l.itemId);
+      let amount;
+      if (l.direction === 'out') amount = valueOut(l.quantity, holding);
+      else {
+        let rate = holding.quantity > 0 ? averageRate(holding) : lastRates.get(l.itemId);
+        if (rate == null) rate = enteredRate;
+        if (rate == null) {
+          const item = itemsById.get(l.itemId);
+          throw AppError.badRequest(`${item.itemName} has never been at ${place}, so it has no rate there. Enter its rate on the count.`);
+        }
+        amount = roundMoney(l.quantity * rate);
+      }
       return { ...l, unitPrice: roundUnitCost(amount / l.quantity), taxPercent: 0, amount };
     });
   }
 
-  assertEnough(entry.lines, available, itemsById, siteNames.get(source) ?? 'this site');
-  // A transfer's lines arrive at the receiving site (and are taken from the site it left); issues and other
-  // adjustments take stock away.
-  const direction = entry.entryType === 'transfer' ? 'in' : 'out';
+  assertEnough(entry.lines, new Map([...held].map(([itemId, h]) => [itemId, h.quantity])), itemsById, place);
+  // A dispatch's lines are what reaches the receiving site (and leaves the sending one); scrap and losses take stock
+  // away. Either way the value is what the material is worth at the site it leaves.
+  const direction = entry.entryType === 'dispatch' ? 'in' : 'out';
   return entry.lines.map((l) => {
-    const totals = values.get(l.itemId);
-    const amount = direction === 'out' ? valueOut(l.quantity, totals) : shareOfValue(l.quantity, totals);
+    const amount = valueOut(l.quantity, holdingOf(l.itemId));
     return { ...l, direction, unitPrice: roundUnitCost(amount / l.quantity), taxPercent: 0, amount };
   });
 }
@@ -261,6 +336,8 @@ async function createEntry({ tenantId, auth, actingUserId, payload }) {
       if (item.status !== 'active') throw AppError.badRequest(`${item.itemName} is archived. Restore it first.`);
     }
     const lines = await valueLines(tenantId, entry, itemsById, siteNames, transaction);
+    const isDispatch = entry.entryType === 'dispatch';
+    const isScrap = entry.entryType === 'scrap';
 
     const entryNumber = await nextSequentialCode(CentringEntry, 'entryNumber', CentringEntry.PREFIXES[entry.entryType], { tenantId, transaction });
     const saved = await CentringEntry.create(
@@ -268,22 +345,35 @@ async function createEntry({ tenantId, auth, actingUserId, payload }) {
         tenantId,
         entryNumber,
         entryType: entry.entryType,
+        dispatchStatus: isDispatch ? 'in_transit' : null,
         entryDate: entry.entryDate,
         fromSiteId: entry.from,
         toSiteId: entry.to,
+        vehicleId: entry.vehicleId ?? null,
+        vehicleNumber: entry.vehicleNumber ?? null,
+        driverName: entry.driverName ?? null,
         supplierId: entry.supplierId ?? null,
         billNumber: entry.billNumber ?? null,
         reason: entry.reason ?? null,
-        purpose: entry.purpose ?? null,
-        issuedTo: entry.issuedTo ?? null,
         remarks: entry.remarks,
         totalAmount: roundMoney(lines.reduce((sum, l) => sum + l.amount, 0)),
+        scrapValue: isScrap ? roundMoney(lines.reduce((sum, l) => sum + l.scrapValue, 0)) : null,
         createdBy: actingUserId,
       },
       { transaction }
     );
     await CentringEntryLine.bulkCreate(
-      lines.map((l) => ({ tenantId, entryId: saved.id, itemId: l.itemId, direction: l.direction, quantity: l.quantity, unitPrice: l.unitPrice, taxPercent: l.taxPercent, amount: l.amount })),
+      lines.map((l) => ({
+        tenantId,
+        entryId: saved.id,
+        itemId: l.itemId,
+        direction: l.direction,
+        quantity: l.quantity,
+        unitPrice: l.unitPrice,
+        taxPercent: l.taxPercent,
+        amount: l.amount,
+        scrapValue: isScrap ? l.scrapValue : null,
+      })),
       { transaction }
     );
     await recordCreate({ tenantId, entityType: 'CentringEntry', entityId: saved.id, performedBy: actingUserId, after: { ...saved.toPublicJSON(), lines } }, { transaction });
@@ -294,29 +384,313 @@ async function createEntry({ tenantId, auth, actingUserId, payload }) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Receiving a dispatch: the receiving site counts each item. What arrived is added to that site, with its share of the
+// value; the rest is missing, with an optional note of what happened to it.
+
+async function receiveDispatch({ tenantId, auth, actingUserId, id, payload }) {
+  const found = await CentringEntry.findOne({ where: { tenantId, id } });
+  if (!found || found.status !== 'active' || found.entryType !== 'dispatch' || !canSeeEntry(auth, found)) throw AppError.notFound('Dispatch not found');
+  if (!canSeeSite(auth, found.toSiteId)) throw AppError.forbidden('Only the receiving site can receive this dispatch');
+
+  const receivedDate = requireBusinessDate(payload.receivedDate, 'Received date');
+  if (receivedDate < found.entryDate) throw AppError.badRequest('Received date cannot be before the dispatch date');
+  const remarks = optionalText(payload.remarks, 'Remarks', { max: 1000 });
+  const given = new Map();
+  if (!Array.isArray(payload.lines)) throw AppError.badRequest('Enter how much of each item arrived');
+  for (const [index, line] of payload.lines.entries()) {
+    const itemId = readId(line?.itemId, `Item ${index + 1}: item`);
+    given.set(itemId, {
+      receivedQuantity: roundQuantity(requireNumber(line?.receivedQuantity, `Item ${index + 1}: received quantity`, { min: 0 })),
+      note: optionalText(line?.shortageNote, `Item ${index + 1}: note`, { max: 255 }),
+    });
+  }
+
+  await sequelize.transaction(async (transaction) => {
+    const lines = await CentringEntryLine.findAll({ where: { tenantId, entryId: found.id }, order: [['id', 'ASC']], transaction });
+    const itemsById = await lockItems(tenantId, lines.map((l) => l.itemId), transaction);
+    // Checked under the row lock, so the same dispatch received or cancelled twice at once can only happen once.
+    const entry = await CentringEntry.findOne({ where: { tenantId, id }, transaction, lock: Transaction.LOCK.UPDATE });
+    if (entry.status !== 'active') throw AppError.notFound('Dispatch not found');
+    if (entry.dispatchStatus === 'received') throw AppError.conflict(`${entry.entryNumber} has already been received`);
+    if (entry.dispatchStatus === 'cancelled') throw AppError.conflict(`${entry.entryNumber} was cancelled`);
+    await assertSitesActive(tenantId, [entry.toSiteId], transaction);
+
+    const before = { ...entry.toPublicJSON() };
+    const counted = [];
+    for (const line of lines) {
+      const item = itemsById.get(line.itemId);
+      const input = given.get(line.itemId);
+      if (!input) throw AppError.badRequest(`Enter how much of ${item?.itemName ?? 'each item'} arrived`);
+      const sent = Number(line.quantity);
+      if (input.receivedQuantity > sent) {
+        throw AppError.badRequest(`${item.itemName}: received cannot be more than the ${formatQuantity(sent, item.unit)} sent`);
+      }
+      const short = roundQuantity(sent - input.receivedQuantity) > 0;
+      const receivedAmount = shareOf(Number(line.amount), input.receivedQuantity, sent);
+      await line.update({ receivedQuantity: input.receivedQuantity, receivedAmount, shortageNote: short ? input.note : null }, { transaction });
+      counted.push({ itemId: line.itemId, sent, received: input.receivedQuantity, receivedAmount, shortageNote: short ? input.note : null });
+    }
+
+    await entry.update(
+      { dispatchStatus: 'received', receivedDate, receivedAt: new Date(), receivedBy: actingUserId, receiveRemarks: remarks },
+      { transaction }
+    );
+    await recordUpdate(
+      { tenantId, entityType: 'CentringEntry', entityId: entry.id, performedBy: actingUserId, before, after: { ...entry.toPublicJSON(), received: counted } },
+      { transaction }
+    );
+  });
+
+  return getEntry({ tenantId, auth, id });
+}
+
+// Cancelling a dispatch that has not been received: the material goes back to the sending site as if it never left.
+async function cancelDispatch({ tenantId, auth, actingUserId, id }) {
+  const found = await CentringEntry.findOne({ where: { tenantId, id } });
+  if (!found || found.status !== 'active' || found.entryType !== 'dispatch' || !canSeeEntry(auth, found)) throw AppError.notFound('Dispatch not found');
+  if (!canSeeSite(auth, found.fromSiteId)) throw AppError.forbidden('Only the sending site can cancel this dispatch');
+
+  await sequelize.transaction(async (transaction) => {
+    const lines = await CentringEntryLine.findAll({ where: { tenantId, entryId: found.id }, transaction });
+    await lockItems(tenantId, lines.map((l) => l.itemId), transaction);
+    const entry = await CentringEntry.findOne({ where: { tenantId, id }, transaction, lock: Transaction.LOCK.UPDATE });
+    if (entry.status !== 'active') throw AppError.notFound('Dispatch not found');
+    if (entry.dispatchStatus === 'received') throw AppError.conflict(`${entry.entryNumber} has already been received, so it can't be cancelled`);
+    if (entry.dispatchStatus === 'cancelled') throw AppError.conflict(`${entry.entryNumber} is already cancelled`);
+    const before = { ...entry.toPublicJSON() };
+    await entry.update({ dispatchStatus: 'cancelled', cancelledAt: new Date(), cancelledBy: actingUserId }, { transaction });
+    await recordUpdate({ tenantId, entityType: 'CentringEntry', entityId: entry.id, performedBy: actingUserId, before, after: entry.toPublicJSON() }, { transaction });
+  });
+
+  return getEntry({ tenantId, auth, id });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Missing material: what a dispatch sent that did not arrive, less anything found since.
+
+// For these dispatches: "dispatchId:itemId" -> { quantity, amount } found so far.
+async function foundSoFar(tenantId, dispatchIds, transaction) {
+  if (dispatchIds.length === 0) return new Map();
+  const rows = await sequelize.query(
+    `SELECT e.related_entry_id AS dispatchId, l.item_id AS itemId, SUM(l.quantity) AS quantity, SUM(l.amount) AS amount
+       FROM centring_entries e JOIN centring_entry_lines l ON l.entry_id = e.id
+      WHERE e.tenant_id = :tenantId AND e.status = 'active' AND e.related_entry_id IN (:dispatchIds)
+      GROUP BY e.related_entry_id, l.item_id`,
+    { replacements: { tenantId, dispatchIds }, type: QueryTypes.SELECT, transaction }
+  );
+  return new Map(rows.map((r) => [`${r.dispatchId}:${r.itemId}`, { quantity: roundQuantity(num(r.quantity)), amount: roundMoney(num(r.amount)) }]));
+}
+
+// What is still missing of one dispatch line: { quantity, value }.
+function stillMissing(line, found) {
+  if (line.receivedQuantity == null) return { quantity: 0, value: 0 };
+  const quantity = roundQuantity(Number(line.quantity) - Number(line.receivedQuantity) - (found?.quantity ?? 0));
+  const value = roundMoney(Number(line.amount) - num(line.receivedAmount) - (found?.amount ?? 0));
+  return quantity > 0 ? { quantity, value: Math.max(value, 0) } : { quantity: 0, value: 0 };
+}
+
+const MISSING_SQL = `
+  SELECT e.id AS entryId, l.id AS lineId, l.item_id AS itemId, l.quantity AS sent, l.received_quantity AS received,
+         l.amount AS amount, l.received_amount AS receivedAmount, l.shortage_note AS shortageNote,
+         COALESCE(f.quantity, 0) AS foundQuantity, COALESCE(f.amount, 0) AS foundAmount
+    FROM centring_entries e
+    JOIN centring_entry_lines l ON l.entry_id = e.id
+    LEFT JOIN (
+      SELECT fe.related_entry_id, fl.item_id, SUM(fl.quantity) AS quantity, SUM(fl.amount) AS amount
+        FROM centring_entries fe JOIN centring_entry_lines fl ON fl.entry_id = fe.id
+       WHERE fe.tenant_id = :tenantId AND fe.status = 'active' AND fe.related_entry_id IS NOT NULL
+       GROUP BY fe.related_entry_id, fl.item_id
+    ) f ON f.related_entry_id = e.id AND f.item_id = l.item_id
+   WHERE e.tenant_id = :tenantId AND e.status = 'active' AND e.entry_type = 'dispatch' AND e.dispatch_status = 'received'
+     AND l.received_quantity < l.quantity`;
+
+// Every dispatch line that arrived short. `open` keeps only what is still missing; `dateFrom`/`dateTo` are on the
+// received date. Each row carries the dispatch's details.
+async function missingRows(tenantId, auth, { siteIds, open = true, dateFrom, dateTo, itemId, limit, offset } = {}) {
+  if (siteIds && siteIds.length === 0) return { rows: [], total: 0, totals: { quantityLines: 0, value: 0 } };
+  const where = [
+    siteIds ? ' AND (e.to_site_id IN (:siteIds) OR e.from_site_id IN (:siteIds))' : '',
+    open ? ' AND l.quantity - l.received_quantity - COALESCE(f.quantity, 0) > 0' : '',
+    dateFrom ? ' AND e.received_date >= :dateFrom' : '',
+    dateTo ? ' AND e.received_date <= :dateTo' : '',
+    itemId ? ' AND l.item_id = :itemId' : '',
+  ].join('');
+  const replacements = { tenantId, siteIds, dateFrom, dateTo, itemId, limit, offset };
+  const paged = limit != null ? ' LIMIT :limit OFFSET :offset' : '';
+  const [found, [counts]] = await Promise.all([
+    sequelize.query(`${MISSING_SQL}${where} ORDER BY e.received_date DESC, e.id DESC, l.id ASC${paged}`, { replacements, type: QueryTypes.SELECT }),
+    sequelize.query(
+      `SELECT COUNT(*) AS total, SUM(GREATEST(x.amount - x.receivedAmount - x.foundAmount, 0)) AS value FROM (${MISSING_SQL}${where}) x`,
+      { replacements, type: QueryTypes.SELECT }
+    ),
+  ]);
+  const withCost = seesCost(auth);
+  const totals = { lines: Number(counts.total), ...(withCost ? { value: roundMoney(num(counts.value)) } : {}) };
+  if (found.length === 0) return { rows: [], total: Number(counts.total), totals };
+
+  const entries = await CentringEntry.findAll({ where: { tenantId, id: [...new Set(found.map((r) => Number(r.entryId)))] } });
+  const [decorated, items] = await Promise.all([
+    decorateHeaders(tenantId, entries),
+    CentringItem.findAll({ where: { tenantId, id: [...new Set(found.map((r) => Number(r.itemId)))] }, attributes: ['id', 'itemName', 'unit'] }),
+  ]);
+  const entryById = new Map(decorated.map((e) => [e.id, e]));
+  const itemById = new Map(items.map((i) => [i.id, i]));
+
+  const rows = found.map((r) => {
+    const entry = entryById.get(Number(r.entryId));
+    const item = itemById.get(Number(r.itemId));
+    const missing = stillMissing(
+      { quantity: r.sent, receivedQuantity: r.received, amount: r.amount, receivedAmount: r.receivedAmount },
+      { quantity: num(r.foundQuantity), amount: num(r.foundAmount) }
+    );
+    return {
+      id: `${r.entryId}-${r.lineId}`,
+      entryId: Number(r.entryId),
+      entryNumber: entry.entryNumber,
+      entryDate: entry.entryDate,
+      receivedDate: entry.receivedDate,
+      receivedAt: entry.receivedAt,
+      fromSiteId: entry.fromSiteId,
+      fromSiteName: entry.fromSiteName,
+      toSiteId: entry.toSiteId,
+      toSiteName: entry.siteName,
+      vehicleLabel: entry.vehicleLabel,
+      driverName: entry.driverName,
+      receivedByName: entry.receivedByName,
+      itemId: Number(r.itemId),
+      itemName: item?.itemName ?? null,
+      unit: item?.unit ?? null,
+      sentQuantity: roundQuantity(num(r.sent)),
+      receivedQuantity: roundQuantity(num(r.received)),
+      shortQuantity: roundQuantity(num(r.sent) - num(r.received)),
+      foundQuantity: roundQuantity(num(r.foundQuantity)),
+      missingQuantity: missing.quantity,
+      shortageNote: r.shortageNote,
+      ...(withCost ? { rate: roundUnitCost(num(r.amount) / num(r.sent)), missingValue: missing.value } : {}),
+    };
+  });
+  return { rows, total: Number(counts.total), totals };
+}
+
+async function getMissing({ tenantId, auth, query }) {
+  const { page, limit, offset } = parseListQuery(query, { sortableFields: ['receivedDate'], defaultSort: 'receivedDate:desc' });
+  const siteIds = siteFilter(auth, query.siteId);
+  const dateFrom = optionalDateFilter(query.dateFrom, 'From date');
+  const dateTo = optionalDateFilter(query.dateTo, 'To date');
+  if (dateFrom && dateTo && dateFrom > dateTo) throw AppError.badRequest('From date must be on or before To date');
+  const itemId = query.itemId ? readId(query.itemId, 'Item') : null;
+  const { rows, total, totals } = await missingRows(tenantId, auth, { siteIds, dateFrom, dateTo, itemId, limit, offset });
+  return { ...buildListResponse(rows, { page, limit, total }), totals };
+}
+
+// Missing material that turned up: it is added to the receiving site by a "Found" adjustment linked to the dispatch,
+// carrying the missing material's share of the value it left the sending site with.
+async function markFound({ tenantId, auth, actingUserId, id, payload }) {
+  const dispatch = await CentringEntry.findOne({ where: { tenantId, id } });
+  if (!dispatch || dispatch.status !== 'active' || dispatch.entryType !== 'dispatch' || !canSeeEntry(auth, dispatch)) throw AppError.notFound('Dispatch not found');
+  if (!canSeeSite(auth, dispatch.toSiteId)) throw AppError.forbidden('Only the receiving site can mark missing material found');
+  const itemId = readId(payload.itemId, 'Item');
+  const quantity = roundQuantity(requireNumber(payload.quantity, 'Quantity found', { min: 0 }));
+  if (quantity <= 0) throw AppError.badRequest('Quantity found must be greater than 0');
+  const entryDate = requireBusinessDate(payload.entryDate, 'Date');
+  const remarks = optionalText(payload.remarks, 'Remarks', { max: 1000 });
+
+  const savedId = await sequelize.transaction(async (transaction) => {
+    const itemsById = await lockItems(tenantId, [itemId], transaction);
+    const entry = await CentringEntry.findOne({ where: { tenantId, id }, transaction, lock: Transaction.LOCK.UPDATE });
+    if (entry.status !== 'active') throw AppError.notFound('Dispatch not found');
+    if (entry.dispatchStatus !== 'received') throw AppError.conflict(`${entry.entryNumber} has not been received yet`);
+    if (entryDate < entry.receivedDate) throw AppError.badRequest('Date cannot be before the dispatch was received');
+    const line = await CentringEntryLine.findOne({ where: { tenantId, entryId: entry.id, itemId }, transaction });
+    const item = itemsById.get(itemId);
+    if (!line || !item) throw AppError.badRequest('This item was not on the dispatch');
+    const missing = stillMissing(line, (await foundSoFar(tenantId, [entry.id], transaction)).get(`${entry.id}:${itemId}`));
+    if (missing.quantity <= 0) throw AppError.conflict(`Nothing of ${item.itemName} is missing on ${entry.entryNumber}`);
+    if (quantity > missing.quantity) throw AppError.badRequest(`Only ${formatQuantity(missing.quantity, item.unit)} of ${item.itemName} is missing`);
+    await assertSitesActive(tenantId, [entry.toSiteId], transaction);
+
+    const amount = shareOf(missing.value, quantity, missing.quantity);
+    const entryNumber = await nextSequentialCode(CentringEntry, 'entryNumber', CentringEntry.PREFIXES.adjustment, { tenantId, transaction });
+    const saved = await CentringEntry.create(
+      {
+        tenantId,
+        entryNumber,
+        entryType: 'adjustment',
+        entryDate,
+        fromSiteId: null,
+        toSiteId: entry.toSiteId,
+        reason: CentringEntry.FOUND_REASON,
+        relatedEntryId: entry.id,
+        remarks,
+        totalAmount: amount,
+        createdBy: actingUserId,
+      },
+      { transaction }
+    );
+    const savedLine = { itemId, direction: 'in', quantity, unitPrice: roundUnitCost(amount / quantity), taxPercent: 0, amount };
+    await CentringEntryLine.create({ tenantId, entryId: saved.id, ...savedLine }, { transaction });
+    await recordCreate({ tenantId, entityType: 'CentringEntry', entityId: saved.id, performedBy: actingUserId, after: { ...saved.toPublicJSON(), lines: [savedLine] } }, { transaction });
+    return saved.id;
+  });
+
+  return getEntry({ tenantId, auth, id: savedId });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Listing and showing entries
 
 function canSeeEntry(auth, entry) {
   return canSeeSite(auth, entry.toSiteId) || (entry.fromSiteId !== null && canSeeSite(auth, entry.fromSiteId));
 }
 
+// An entry's own details in words: sites, people, vehicle, and the dispatch a "Found" adjustment belongs to.
+async function decorateHeaders(tenantId, entries) {
+  if (entries.length === 0) return [];
+  const userIds = [...new Set(entries.flatMap((e) => [e.createdBy, e.receivedBy, e.cancelledBy]).filter(Boolean))];
+  const [names, users, suppliers, vehicles, related] = await Promise.all([
+    siteNamesById(tenantId, entries.flatMap((e) => [e.fromSiteId, e.toSiteId])),
+    User.findAll({ where: { tenantId, id: userIds }, attributes: ['id', 'name'] }),
+    CentringSupplier.findAll({ where: { tenantId, id: [...new Set(entries.map((e) => e.supplierId).filter(Boolean))] }, attributes: ['id', 'supplierName'] }),
+    Vehicle.findAll({ where: { tenantId, id: [...new Set(entries.map((e) => e.vehicleId).filter(Boolean))] }, attributes: ['id', 'registrationNumber'] }),
+    CentringEntry.findAll({ where: { tenantId, id: [...new Set(entries.map((e) => e.relatedEntryId).filter(Boolean))] }, attributes: ['id', 'entryNumber'] }),
+  ]);
+  const userNames = new Map(users.map((u) => [u.id, u.name]));
+  const supplierNames = new Map(suppliers.map((s) => [s.id, s.supplierName]));
+  const vehicleNumbers = new Map(vehicles.map((v) => [v.id, v.registrationNumber]));
+  const relatedNumbers = new Map(related.map((r) => [r.id, r.entryNumber]));
+
+  return entries.map((e) => ({
+    ...e.toPublicJSON(),
+    typeLabel: TYPE_LABEL[e.entryType],
+    siteName: siteName(names, e.toSiteId),
+    fromSiteName: e.fromSiteId ? siteName(names, e.fromSiteId) : null,
+    supplierName: e.supplierId ? (supplierNames.get(e.supplierId) ?? null) : null,
+    vehicleLabel: e.vehicleId ? (vehicleNumbers.get(e.vehicleId) ?? null) : e.vehicleNumber,
+    relatedEntryNumber: e.relatedEntryId ? (relatedNumbers.get(e.relatedEntryId) ?? null) : null,
+    createdByName: userNames.get(e.createdBy) ?? null,
+    receivedByName: e.receivedBy ? (userNames.get(e.receivedBy) ?? null) : null,
+    cancelledByName: e.cancelledBy ? (userNames.get(e.cancelledBy) ?? null) : null,
+  }));
+}
+
 async function decorate(tenantId, auth, entries) {
   if (entries.length === 0) return [];
   const withCost = seesCost(auth);
-  const [names, users, suppliers, lines] = await Promise.all([
-    siteNamesById(tenantId, entries.flatMap((e) => [e.fromSiteId, e.toSiteId])),
-    User.findAll({ where: { tenantId, id: [...new Set(entries.map((e) => e.createdBy))] }, attributes: ['id', 'name'] }),
-    CentringSupplier.findAll({ where: { tenantId, id: [...new Set(entries.map((e) => e.supplierId).filter(Boolean))] }, attributes: ['id', 'supplierName'] }),
+  const dispatchIds = entries.filter((e) => e.entryType === 'dispatch').map((e) => e.id);
+  const [headers, lines, found] = await Promise.all([
+    decorateHeaders(tenantId, entries),
     CentringEntryLine.findAll({
       where: { tenantId, entryId: entries.map((e) => e.id) },
       include: [{ model: CentringItem, as: 'item', attributes: ['id', 'itemName', 'unit'], include: itemInclude }],
       order: [['id', 'ASC']],
     }),
+    foundSoFar(tenantId, dispatchIds),
   ]);
-  const userNames = new Map(users.map((u) => [u.id, u.name]));
-  const supplierNames = new Map(suppliers.map((s) => [s.id, s.supplierName]));
   const linesByEntry = new Map();
   for (const l of lines) {
+    const isDispatch = dispatchIds.includes(l.entryId);
+    const foundHere = isDispatch ? found.get(`${l.entryId}:${l.itemId}`) : null;
+    const missing = isDispatch ? stillMissing(l, foundHere) : null;
     linesByEntry.set(l.entryId, [
       ...(linesByEntry.get(l.entryId) ?? []),
       {
@@ -327,23 +701,41 @@ async function decorate(tenantId, auth, entries) {
         subCategoryName: l.item?.subCategory?.subCategoryName ?? null,
         direction: l.direction,
         quantity: Number(l.quantity),
-        ...(withCost ? { unitPrice: Number(l.unitPrice), taxPercent: Number(l.taxPercent), amount: Number(l.amount) } : {}),
+        ...(isDispatch
+          ? {
+              receivedQuantity: l.receivedQuantity == null ? null : Number(l.receivedQuantity),
+              shortQuantity: l.receivedQuantity == null ? 0 : roundQuantity(Number(l.quantity) - Number(l.receivedQuantity)),
+              foundQuantity: foundHere?.quantity ?? 0,
+              missingQuantity: missing.quantity,
+              shortageNote: l.shortageNote,
+            }
+          : {}),
+        ...(withCost
+          ? {
+              unitPrice: Number(l.unitPrice),
+              taxPercent: Number(l.taxPercent),
+              amount: Number(l.amount),
+              ...(isDispatch ? { receivedAmount: l.receivedAmount == null ? null : Number(l.receivedAmount), missingValue: missing.value } : {}),
+              ...(l.scrapValue != null ? { scrapValue: Number(l.scrapValue) } : {}),
+            }
+          : {}),
       },
     ]);
   }
 
-  return entries.map((e) => {
-    const json = e.toPublicJSON();
-    if (!withCost) delete json.totalAmount;
-    return {
-      ...json,
-      typeLabel: TYPE_LABEL[e.entryType],
-      siteName: siteName(names, e.toSiteId),
-      fromSiteName: e.fromSiteId ? siteName(names, e.fromSiteId) : null,
-      supplierName: e.supplierId ? (supplierNames.get(e.supplierId) ?? null) : null,
-      createdByName: userNames.get(e.createdBy) ?? null,
-      lines: linesByEntry.get(e.id) ?? [],
-    };
+  return headers.map((json) => {
+    const entryLines = linesByEntry.get(json.id) ?? [];
+    const result = { ...json, lines: entryLines };
+    if (!withCost) {
+      delete result.totalAmount;
+      delete result.scrapValue;
+    }
+    if (json.entryType === 'dispatch') {
+      result.missingQuantity = roundQuantity(entryLines.reduce((sum, l) => sum + l.missingQuantity, 0));
+      result.shortLines = entryLines.filter((l) => l.shortQuantity > 0).length;
+      if (withCost) result.missingValue = roundMoney(entryLines.reduce((sum, l) => sum + l.missingValue, 0));
+    }
+    return result;
   });
 }
 
@@ -354,6 +746,13 @@ async function listEntries({ tenantId, auth, query }) {
   if (siteIds) and.push({ [Op.or]: [{ toSiteId: { [Op.in]: siteIds } }, { fromSiteId: { [Op.in]: siteIds } }] });
   const entryType = parseEnumFilter(query.entryType, CentringEntry.TYPES, 'Type');
   if (entryType) and.push({ entryType });
+  const dispatchStatus = parseEnumFilter(query.dispatchStatus, CentringEntry.DISPATCH_STATUSES, 'Status');
+  if (dispatchStatus) and.push({ entryType: 'dispatch', dispatchStatus });
+  // Dispatches on their way to the user's sites (or to the site asked for).
+  if (query.incoming === 'true') {
+    and.push({ entryType: 'dispatch', dispatchStatus: 'in_transit' });
+    if (siteIds) and.push({ toSiteId: { [Op.in]: siteIds } });
+  }
   const dateFrom = optionalDateFilter(query.dateFrom, 'From date');
   const dateTo = optionalDateFilter(query.dateTo, 'To date');
   if (dateFrom && dateTo && dateFrom > dateTo) throw AppError.badRequest('From date must be on or before To date');
@@ -366,7 +765,15 @@ async function listEntries({ tenantId, auth, query }) {
   const search = typeof query.search === 'string' ? query.search.trim() : '';
   if (search) {
     const pattern = { [Op.like]: containsPattern(search) };
-    and.push({ [Op.or]: [{ entryNumber: pattern }, { billNumber: pattern }, { purpose: pattern }] });
+    and.push({
+      [Op.or]: [
+        { entryNumber: pattern },
+        { billNumber: pattern },
+        { vehicleNumber: pattern },
+        { driverName: pattern },
+        { vehicleId: { [Op.in]: sequelize.literal(`(SELECT id FROM vehicles WHERE tenant_id = ${sequelize.escape(tenantId)} AND registration_number LIKE ${sequelize.escape(containsPattern(search))})`) } },
+      ],
+    });
   }
 
   const { rows, count } = await CentringEntry.findAndCountAll({ where: { [Op.and]: and }, order: [['entryDate', 'DESC'], ['id', 'DESC']], limit, offset });
@@ -377,12 +784,19 @@ async function getEntry({ tenantId, auth, id }) {
   const entry = await CentringEntry.findOne({ where: { tenantId, id } });
   if (!entry || entry.status !== 'active' || !canSeeEntry(auth, entry)) throw AppError.notFound('Centring entry not found');
   const [json] = await decorate(tenantId, auth, [entry]);
+  if (entry.entryType === 'dispatch') {
+    // The "Found" adjustments made for this dispatch, so its page can link to them.
+    const foundEntries = await CentringEntry.findAll({ where: { tenantId, relatedEntryId: entry.id, status: 'active' }, attributes: ['id', 'entryNumber', 'entryDate'], order: [['id', 'ASC']] });
+    json.foundEntries = foundEntries.map((f) => ({ id: f.id, entryNumber: f.entryNumber, entryDate: f.entryDate }));
+  }
   return json;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Deleting an entry undoes it. That is refused when the stock it brought to a site has since been used, or when later
-// issues or losses were valued using a purchase's price.
+// Deleting an entry undoes it. That is refused when the stock it brought to a site has since been used, or when a later
+// entry was valued at that same site's rate, which this entry helped make. Only that one site is looked at: what
+// happens at other sites never stops a delete. A received dispatch whose missing material was found needs its "Found"
+// adjustments deleted first.
 
 async function deleteEntry({ tenantId, auth, actingUserId, id, confirmation }) {
   if (confirmation !== 'DELETE') throw AppError.badRequest('Type DELETE to confirm this action.');
@@ -395,30 +809,48 @@ async function deleteEntry({ tenantId, auth, actingUserId, id, confirmation }) {
     const entry = await CentringEntry.findOne({ where: { tenantId, id }, transaction, lock: Transaction.LOCK.UPDATE });
     if (entry.status !== 'active') throw AppError.conflict('This entry is already deleted');
 
-    const added = lines.filter((l) => l.direction === 'in');
+    const isDispatch = entry.entryType === 'dispatch';
+    if (isDispatch && entry.dispatchStatus === 'received') {
+      const linked = await CentringEntry.findOne({ where: { tenantId, relatedEntryId: entry.id, status: 'active' }, transaction });
+      if (linked) throw AppError.conflict(`${entry.entryNumber} can't be deleted: ${linked.entryNumber} marked some of its missing material found. Delete ${linked.entryNumber} first.`);
+    }
+
+    // What this entry added to its site: a dispatch only what arrived, and only once received.
+    const added = lines
+      .map((l) => ({ itemId: l.itemId, quantity: isDispatch ? num(l.receivedQuantity) : l.direction === 'in' ? Number(l.quantity) : 0 }))
+      .filter((l) => l.quantity > 0 && (!isDispatch || entry.dispatchStatus === 'received'));
     if (added.length) {
-      const available = await stockAt(tenantId, entry.toSiteId, added.map((l) => l.itemId), transaction);
-      const place = siteName(await siteNamesById(tenantId, [entry.toSiteId]), entry.toSiteId);
+      const site = entry.toSiteId;
+      const place = siteName(await siteNamesById(tenantId, [site]), site);
+      const available = await stockAt(tenantId, site, added.map((l) => l.itemId), transaction);
       for (const line of added) {
         const item = itemsById.get(line.itemId);
         const have = available.get(line.itemId) ?? 0;
-        if (Number(line.quantity) > have) {
+        if (line.quantity > have) {
           throw AppError.conflict(
             `${entry.entryNumber} can't be deleted: it brought ${formatQuantity(line.quantity, item.unit)} of ${item.itemName} to ${place}, but only ${formatQuantity(have, item.unit)} is there now. Delete the later entries that used it first.`
           );
         }
       }
-    }
 
-    if (entry.entryType === 'purchase') {
-      const later = await CentringEntryLine.findOne({
-        where: { tenantId, itemId: lines.map((l) => l.itemId), direction: 'out', entryId: { [Op.gt]: entry.id } },
-        include: [{ model: CentringEntry, as: 'entry', where: { status: 'active', entryType: { [Op.in]: ['issue', 'adjustment'] } }, attributes: ['entryNumber'] }],
-        transaction,
-      });
+      // Later entries valued at this site's rate: anything that took these items from it, and stock counts there.
+      // "Later" is by the time each was recorded, as the database keeps it (to the second); within the same second, by
+      // the order they were saved in.
+      const [later] = await sequelize.query(
+        `SELECT x.item_id AS itemId, e2.entry_number AS entryNumber
+           FROM (${LEGS_SQL}) x
+           JOIN centring_entries e2 ON e2.id = x.entry_id
+           JOIN (SELECT ${isDispatch ? 'received_at' : 'created_at'} AS at FROM centring_entries WHERE id = :id) self
+          WHERE x.site_id = :site AND x.item_id IN (:itemIds) AND x.entry_id <> :id
+            AND (x.moved_at > self.at OR (x.moved_at = self.at AND x.entry_id > :id))
+            AND (x.quantity < 0 OR (e2.entry_type = 'adjustment' AND e2.reason = 'Stock count'))
+          ORDER BY x.moved_at ASC, x.entry_id ASC
+          LIMIT 1`,
+        { replacements: { tenantId, site, itemIds: added.map((l) => l.itemId), id: entry.id }, type: QueryTypes.SELECT, transaction }
+      );
       if (later) {
         throw AppError.conflict(
-          `${entry.entryNumber} can't be deleted: ${later.entry.entryNumber}, a later entry for ${itemsById.get(later.itemId).itemName}, was valued using its price. Delete ${later.entry.entryNumber} first.`
+          `${entry.entryNumber} can't be deleted: ${later.entryNumber}, a later entry for ${itemsById.get(Number(later.itemId)).itemName} at ${place}, was valued at that site's rate, which ${entry.entryNumber} is part of. Delete ${later.entryNumber} first.`
         );
       }
     }
@@ -431,60 +863,75 @@ async function deleteEntry({ tenantId, auth, actingUserId, id, confirmation }) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Reports: for each site what was bought, issued, moved and lost in a period, with the value it holds now; and
-// purchases by supplier.
+// Reports: for each site the value it held at the start of the period, what was bought, received, dispatched, scrapped
+// and lost in it, and the value it held at the end; scrap by site with its scrap value; material that went missing on
+// the way; and purchases by supplier. The site figures come from the same saved amounts as the stock, so for every
+// site: opening + purchased + received − dispatched − scrapped − lost = closing. Missing material and material still
+// in transit belong to no site, so they are not in any site's figures.
 
 async function getReports({ tenantId, auth, query }) {
   const siteIds = siteFilter(auth, query.siteId);
   const dateFrom = optionalDateFilter(query.dateFrom, 'From date');
   const dateTo = optionalDateFilter(query.dateTo, 'To date');
   if (dateFrom && dateTo && dateFrom > dateTo) throw AppError.badRequest('From date must be on or before To date');
-  const period = [dateFrom ? ' AND e.entry_date >= :dateFrom' : '', dateTo ? ' AND e.entry_date <= :dateTo' : ''].join('');
+  const period = (column) => [dateFrom ? ` AND ${column} >= :dateFrom` : '', dateTo ? ` AND ${column} <= :dateTo` : ''].join('');
   const sites = (column) => (siteIds ? ` AND ${column} IN (:siteIds)` : '');
   const replacements = { tenantId, dateFrom, dateTo, siteIds };
   const run = (sql) => sequelize.query(sql, { replacements, type: QueryTypes.SELECT });
 
-  const [moves, purchases, stock, values] = await Promise.all([
-    run(`SELECT x.site_id AS siteId, x.kind, SUM(x.amount) AS amount
-           FROM (
-             SELECT e.to_site_id AS site_id,
-                    CASE WHEN e.entry_type = 'purchase' THEN 'purchased'
-                         WHEN e.entry_type = 'issue' THEN 'issued'
-                         WHEN e.entry_type = 'transfer' THEN 'transferIn'
-                         WHEN l.direction = 'out' THEN 'loss' ELSE 'found' END AS kind,
-                    l.amount
-               FROM centring_entries e JOIN centring_entry_lines l ON l.entry_id = e.id
-              WHERE e.tenant_id = :tenantId AND e.status = 'active'${period}
-             UNION ALL
-             SELECT e.from_site_id, 'transferOut', l.amount
-               FROM centring_entries e JOIN centring_entry_lines l ON l.entry_id = e.id
-              WHERE e.tenant_id = :tenantId AND e.status = 'active' AND e.entry_type = 'transfer'${period}
-           ) x
-          WHERE 1 = 1${sites('x.site_id')}
-          GROUP BY x.site_id, x.kind`),
+  const [moves, scraps, purchases, closing, opening, missing] = await Promise.all([
+    run(`SELECT x.site_id AS siteId,
+                CASE WHEN e.entry_type = 'purchase' THEN 'purchased'
+                     WHEN e.entry_type = 'dispatch' AND x.leg = 0 THEN 'received'
+                     WHEN e.entry_type = 'dispatch' THEN 'dispatched'
+                     WHEN e.entry_type = 'scrap' THEN 'scrapped'
+                     WHEN e.related_entry_id IS NOT NULL THEN 'received'
+                     WHEN x.quantity < 0 THEN 'loss' ELSE 'found' END AS kind,
+                SUM(ABS(x.value)) AS amount
+           FROM (${LEGS_SQL}) x JOIN centring_entries e ON e.id = x.entry_id
+          WHERE 1 = 1${period('x.move_date')}${sites('x.site_id')}
+          GROUP BY x.site_id, kind`),
+    run(`SELECT e.to_site_id AS siteId, COUNT(*) AS entries, SUM(e.total_amount) AS cost, SUM(COALESCE(e.scrap_value, 0)) AS scrapValue
+           FROM centring_entries e
+          WHERE e.tenant_id = :tenantId AND e.status = 'active' AND e.entry_type = 'scrap'${period('e.entry_date')}${sites('e.to_site_id')}
+          GROUP BY e.to_site_id`),
     run(`SELECT e.supplier_id AS supplierId, COUNT(*) AS bills, SUM(e.total_amount) AS amount
            FROM centring_entries e
-          WHERE e.tenant_id = :tenantId AND e.status = 'active' AND e.entry_type = 'purchase'${period}${sites('e.to_site_id')}
+          WHERE e.tenant_id = :tenantId AND e.status = 'active' AND e.entry_type = 'purchase'${period('e.entry_date')}${sites('e.to_site_id')}
           GROUP BY e.supplier_id`),
-    stockRows(tenantId, { siteIds }),
-    itemValues(tenantId),
+    stockRows(tenantId, { siteIds, dateTo }),
+    dateFrom ? stockRows(tenantId, { siteIds, before: dateFrom }) : [],
+    missingRows(tenantId, auth, { siteIds, open: false, dateFrom, dateTo }),
   ]);
 
   const rows = new Map();
   const row = (id) => {
     const key = Number(id);
-    if (!rows.has(key)) rows.set(key, { siteId: key, purchased: 0, issued: 0, transferIn: 0, transferOut: 0, loss: 0, found: 0, stockValue: 0 });
+    if (!rows.has(key)) {
+      rows.set(key, { siteId: key, openingValue: 0, purchased: 0, received: 0, dispatched: 0, scrapped: 0, loss: 0, found: 0, closingValue: 0 });
+    }
     return rows.get(key);
   };
-  for (const m of moves) row(m.siteId)[m.kind] += Number(m.amount);
-  for (const s of stock) if (s.quantity !== 0) row(s.siteId).stockValue += shareOfValue(s.quantity, values.get(s.itemId));
+  for (const m of moves) row(m.siteId)[m.kind] += num(m.amount);
+  for (const s of opening) if (s.quantity !== 0 || s.value !== 0) row(s.siteId).openingValue += s.value;
+  for (const s of closing) if (s.quantity !== 0 || s.value !== 0) row(s.siteId).closingValue += s.value;
 
-  const names = await siteNamesById(tenantId, [...rows.keys()]);
+  const names = await siteNamesById(tenantId, [...rows.keys(), ...scraps.map((s) => s.siteId)]);
   const siteRows = [...rows.values()]
     .map((r) => {
       const done = { ...r, netLoss: r.loss - r.found };
+      delete done.loss;
+      delete done.found;
       for (const key of Object.keys(done)) if (key !== 'siteId') done[key] = roundMoney(done[key]);
       return { ...done, siteName: siteName(names, r.siteId) };
+    })
+    .sort((a, b) => a.siteName.localeCompare(b.siteName));
+
+  const scrapRows = scraps
+    .map((s) => {
+      const cost = roundMoney(num(s.cost));
+      const scrapValue = roundMoney(num(s.scrapValue));
+      return { siteId: Number(s.siteId), siteName: siteName(names, s.siteId), entries: Number(s.entries), cost, scrapValue, loss: roundMoney(cost - scrapValue) };
     })
     .sort((a, b) => a.siteName.localeCompare(b.siteName));
 
@@ -492,35 +939,47 @@ async function getReports({ tenantId, auth, query }) {
     (await CentringSupplier.findAll({ where: { tenantId, id: purchases.map((p) => p.supplierId) }, attributes: ['id', 'supplierName'] })).map((s) => [s.id, s.supplierName])
   );
 
-  const totals = { purchased: 0, issued: 0, transferIn: 0, transferOut: 0, netLoss: 0, stockValue: 0 };
+  const totals = { openingValue: 0, purchased: 0, received: 0, dispatched: 0, scrapped: 0, netLoss: 0, closingValue: 0 };
   for (const r of siteRows) for (const key of Object.keys(totals)) totals[key] = roundMoney(totals[key] + r[key]);
+  const scrapTotals = { cost: 0, scrapValue: 0, loss: 0 };
+  for (const r of scrapRows) for (const key of Object.keys(scrapTotals)) scrapTotals[key] = roundMoney(scrapTotals[key] + r[key]);
+  // Missing in the period: everything that did not arrive on dispatches received in it, at its value when sent.
+  const missingTotals = {
+    lines: missing.rows.length,
+    shortValue: roundMoney(missing.rows.reduce((sum, r) => sum + (r.rate * r.shortQuantity), 0)),
+    stillMissingValue: roundMoney(missing.rows.reduce((sum, r) => sum + r.missingValue, 0)),
+  };
 
   return {
     sites: siteRows,
+    scrap: scrapRows,
+    missing: missing.rows,
     suppliers: purchases
-      .map((p) => ({ supplierId: p.supplierId, supplierName: supplierNames.get(p.supplierId) ?? '—', bills: Number(p.bills), amount: roundMoney(Number(p.amount)) }))
+      .map((p) => ({ supplierId: p.supplierId, supplierName: supplierNames.get(p.supplierId) ?? '—', bills: Number(p.bills), amount: roundMoney(num(p.amount)) }))
       .sort((a, b) => b.amount - a.amount),
     totals,
+    scrapTotals,
+    missingTotals,
   };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Transaction history: every item an entry moved, one row per item per site, newest first — like Inventory's ledger.
-// A transfer is two rows: out of the site it left, into the site it reached.
+// A dispatch is two rows: out of the site it left on the dispatch date, and into the site it reached on the day it was
+// received (with only what arrived). A dispatch still in transit has only its first row.
 
-const LEDGER_COLUMNS = `l.id AS lineId, e.entry_number AS entryNumber, e.entry_type AS entryType, e.entry_date AS entryDate,
-       e.created_at AS createdAt, l.item_id AS itemId, l.amount AS amount, e.supplier_id AS supplierId,
-       e.bill_number AS billNumber, e.purpose AS purpose, e.issued_to AS issuedTo, e.reason AS reason, e.created_by AS createdBy`;
-
-const LEDGER_SQL = `
-  SELECT e.id AS entryId, 0 AS leg, e.to_site_id AS siteId, e.from_site_id AS otherSiteId,
-         CASE WHEN l.direction = 'out' THEN -l.quantity ELSE l.quantity END AS quantity, ${LEDGER_COLUMNS}
-    FROM centring_entries e JOIN centring_entry_lines l ON l.entry_id = e.id
-   WHERE e.tenant_id = :tenantId AND e.status = 'active'
-  UNION ALL
-  SELECT e.id, 1, e.from_site_id, e.to_site_id, -l.quantity, ${LEDGER_COLUMNS}
-    FROM centring_entries e JOIN centring_entry_lines l ON l.entry_id = e.id
-   WHERE e.tenant_id = :tenantId AND e.status = 'active' AND e.entry_type = 'transfer'`;
+const TRANSACTION_SQL = `
+  SELECT x.entry_id AS entryId, x.leg, x.site_id AS siteId, x.other_site_id AS otherSiteId, x.line_id AS lineId,
+         x.item_id AS itemId, x.quantity, x.value AS amount, x.move_date AS entryDate, x.moved_at AS createdAt,
+         e.entry_number AS entryNumber, e.entry_type AS entryType, e.dispatch_status AS dispatchStatus,
+         e.supplier_id AS supplierId, e.bill_number AS billNumber, e.reason AS reason, e.related_entry_id AS relatedEntryId,
+         e.vehicle_id AS vehicleId, e.vehicle_number AS vehicleNumber, e.driver_name AS driverName,
+         CASE WHEN e.entry_type = 'dispatch' AND x.leg = 0 THEN e.received_by ELSE e.created_by END AS createdBy,
+         l.quantity AS sentQuantity, l.scrap_value AS scrapValue
+    FROM (${LEGS_SQL}) x
+    JOIN centring_entries e ON e.id = x.entry_id
+    JOIN centring_entry_lines l ON l.id = x.line_id
+   WHERE x.quantity <> 0`;
 
 async function getTransactions({ tenantId, auth, query }) {
   const { page, limit, offset } = parseListQuery(query, { sortableFields: ['entryDate'], defaultSort: 'entryDate:desc' });
@@ -534,61 +993,78 @@ async function getTransactions({ tenantId, auth, query }) {
   if (siteIds && siteIds.length === 0) return buildListResponse([], { page, limit, total: 0 });
 
   const where = [
-    siteIds ? ' AND x.siteId IN (:siteIds)' : '',
-    itemId ? ' AND x.itemId = :itemId' : '',
-    entryType ? ' AND x.entryType = :entryType' : '',
-    dateFrom ? ' AND x.entryDate >= :dateFrom' : '',
-    dateTo ? ' AND x.entryDate <= :dateTo' : '',
+    siteIds ? ' AND t.siteId IN (:siteIds)' : '',
+    itemId ? ' AND t.itemId = :itemId' : '',
+    entryType ? ' AND t.entryType = :entryType' : '',
+    dateFrom ? ' AND t.entryDate >= :dateFrom' : '',
+    dateTo ? ' AND t.entryDate <= :dateTo' : '',
   ].join('');
   const replacements = { tenantId, siteIds, itemId, entryType, dateFrom, dateTo, limit, offset };
   const [[{ total }], rows] = await Promise.all([
-    sequelize.query(`SELECT COUNT(*) AS total FROM (${LEDGER_SQL}) x WHERE 1 = 1${where}`, { replacements, type: QueryTypes.SELECT }),
+    sequelize.query(`SELECT COUNT(*) AS total FROM (${TRANSACTION_SQL}) t WHERE 1 = 1${where}`, { replacements, type: QueryTypes.SELECT }),
     sequelize.query(
-      `SELECT x.* FROM (${LEDGER_SQL}) x WHERE 1 = 1${where}
-        ORDER BY x.entryDate DESC, x.createdAt DESC, x.entryId DESC, x.leg DESC, x.lineId ASC
+      `SELECT t.* FROM (${TRANSACTION_SQL}) t WHERE 1 = 1${where}
+        ORDER BY t.entryDate DESC, t.createdAt DESC, t.entryId DESC, t.leg ASC, t.lineId ASC
         LIMIT :limit OFFSET :offset`,
       { replacements, type: QueryTypes.SELECT }
     ),
   ]);
   if (rows.length === 0) return buildListResponse([], { page, limit, total: Number(total) });
 
-  const [names, items, users, suppliers] = await Promise.all([
+  const [names, items, users, suppliers, vehicles, related] = await Promise.all([
     siteNamesById(tenantId, rows.flatMap((r) => [r.siteId, r.otherSiteId].filter(Boolean))),
     CentringItem.findAll({ where: { tenantId, id: [...new Set(rows.map((r) => r.itemId))] }, attributes: ['id', 'itemName', 'unit'] }),
-    User.findAll({ where: { tenantId, id: [...new Set(rows.map((r) => r.createdBy))] }, attributes: ['id', 'name'] }),
+    User.findAll({ where: { tenantId, id: [...new Set(rows.map((r) => r.createdBy).filter(Boolean))] }, attributes: ['id', 'name'] }),
     CentringSupplier.findAll({ where: { tenantId, id: [...new Set(rows.map((r) => r.supplierId).filter(Boolean))] }, attributes: ['id', 'supplierName'] }),
+    Vehicle.findAll({ where: { tenantId, id: [...new Set(rows.map((r) => r.vehicleId).filter(Boolean))] }, attributes: ['id', 'registrationNumber'] }),
+    CentringEntry.findAll({ where: { tenantId, id: [...new Set(rows.map((r) => r.relatedEntryId).filter(Boolean))] }, attributes: ['id', 'entryNumber'] }),
   ]);
   const itemById = new Map(items.map((i) => [i.id, i]));
   const userNames = new Map(users.map((u) => [u.id, u.name]));
   const supplierNames = new Map(suppliers.map((s) => [s.id, s.supplierName]));
+  const vehicleNumbers = new Map(vehicles.map((v) => [v.id, v.registrationNumber]));
+  const relatedNumbers = new Map(related.map((r) => [r.id, r.entryNumber]));
 
   const data = rows.map((r) => {
     const quantity = roundQuantity(Number(r.quantity));
     const amount = roundMoney(Number(r.amount));
     const item = itemById.get(Number(r.itemId));
+    const arrived = r.entryType === 'dispatch' && Number(r.leg) === 0;
     return {
       id: `${r.entryId}-${r.lineId}-${r.leg}`,
       entryId: Number(r.entryId),
       entryNumber: r.entryNumber,
       entryType: r.entryType,
+      // For a dispatch: "out" at the site it left, "in" at the site it reached.
+      leg: r.entryType === 'dispatch' ? (arrived ? 'in' : 'out') : null,
+      dispatchStatus: r.dispatchStatus,
       entryDate: r.entryDate,
       createdAt: r.createdAt,
       siteId: Number(r.siteId),
       siteName: siteName(names, r.siteId),
-      // For a transfer, the other end: where it went (row at the site it left) or came from (row at the site it reached).
+      // For a dispatch, the other end: where it went (row at the site it left) or came from (row at the site it reached).
       otherSiteName: r.otherSiteId ? siteName(names, r.otherSiteId) : null,
       itemId: Number(r.itemId),
       itemName: item?.itemName ?? null,
       unit: item?.unit ?? null,
       quantity,
+      // On the row where a dispatch arrived: how much of what was sent did not.
+      shortQuantity: arrived ? roundQuantity(Number(r.sentQuantity) - quantity) : 0,
       supplierName: r.supplierId ? (supplierNames.get(Number(r.supplierId)) ?? null) : null,
       billNumber: r.billNumber,
-      purpose: r.purpose,
-      issuedTo: r.issuedTo,
       reason: r.reason,
+      relatedEntryNumber: r.relatedEntryId ? (relatedNumbers.get(Number(r.relatedEntryId)) ?? null) : null,
+      vehicleLabel: r.vehicleId ? (vehicleNumbers.get(Number(r.vehicleId)) ?? null) : r.vehicleNumber,
+      driverName: r.driverName,
       createdByName: userNames.get(Number(r.createdBy)) ?? null,
       // What the material is worth: the purchase price incl. tax, or the average rate it moved at.
-      ...(withCost ? { rate: quantity ? roundUnitCost(amount / Math.abs(quantity)) : 0, amount: quantity < 0 ? -amount : amount } : {}),
+      ...(withCost
+        ? {
+            rate: quantity ? roundUnitCost(Math.abs(amount) / Math.abs(quantity)) : 0,
+            amount,
+            ...(r.entryType === 'scrap' ? { scrapValue: roundMoney(num(r.scrapValue)) } : {}),
+          }
+        : {}),
     };
   });
   return buildListResponse(data, { page, limit, total: Number(total) });
@@ -598,7 +1074,11 @@ module.exports = {
   getSites,
   getStock,
   getTransactions,
+  getMissing,
   createEntry,
+  receiveDispatch,
+  cancelDispatch,
+  markFound,
   listEntries,
   getEntry,
   deleteEntry,

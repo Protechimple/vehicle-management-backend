@@ -75,7 +75,7 @@ InventoryTransaction.init(
       references: { model: 'units_of_measure', key: 'id' },
     },
     unitCost: {
-      type: DataTypes.DECIMAL(14, 2),
+      type: DataTypes.DECIMAL(14, 4),
       allowNull: false,
       defaultValue: 0,
     },
