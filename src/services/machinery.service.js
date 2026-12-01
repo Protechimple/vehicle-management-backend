@@ -28,9 +28,15 @@ const {
   isRcplCollision,
   RCPL_TAKEN_MESSAGE,
 } = require('./assetIdentifier.service');
-const { saveComplianceDocuments } = require('./complianceDocument.service');
+const {
+  saveComplianceDocuments,
+  readComplianceInput,
+  isDocEntered,
+  DOC_TYPE_PAYLOAD_KEYS,
+} = require('./complianceDocument.service');
 const { createDocumentsForNewAsset } = require('./assetDocument.service');
 const storage = require('./storage.service');
+const { coverPhotoIdsFor } = require('./assetPhoto.service');
 
 const repo = createTenantScopedRepository(Machinery);
 
@@ -147,15 +153,122 @@ async function listMachinery({ tenantId, auth, query }) {
   }
 
   const { rows, count } = await repo.findAndCountAll(tenantId, { where, order, limit, offset });
+  const coverPhotoIds = await coverPhotoIdsFor(tenantId, 'MACHINERY', rows.map((machine) => machine.assetId));
 
-  return buildListResponse(rows.map(toPublic), { page, limit, total: count });
+  return buildListResponse(
+    rows.map((machine) => ({ ...toPublic(machine), coverPhotoId: coverPhotoIds.get(machine.assetId) ?? null })),
+    { page, limit, total: count }
+  );
 }
 
 async function getMachine({ tenantId, auth, id }) {
   const machine = await repo.findByPk(tenantId, id);
   if (!machine) throw AppError.notFound('Machinery not found');
   assertSiteAllowed(auth, machine.currentSiteId, 'Machinery not found');
-  return toPublic(machine);
+  const coverPhotoIds = await coverPhotoIdsFor(tenantId, 'MACHINERY', [machine.assetId]);
+  return { ...toPublic(machine), coverPhotoId: coverPhotoIds.get(machine.assetId) ?? null };
+}
+
+// Checks one machine's create payload and collects every problem instead of stopping at the first, so a bulk
+// import can show them all per row. Uniqueness and site checks that need the database are left to the caller.
+function validateMachineryCandidate(payload, auth) {
+  const errors = [];
+  const attempt = (field, read) => {
+    try {
+      return read();
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      errors.push({ field, message: error.message });
+      return undefined;
+    }
+  };
+
+  const baseInput = {};
+  const requiredFields = ['rcpl', 'type', 'fuelType', 'currentHours', 'serviceIntervalHours'];
+  for (const field of [...requiredFields, 'name', 'modelNumber', 'serialNumber', 'year']) {
+    // The partial reader skips an absent field, so a required one is passed as blank to be reported.
+    const value = payload[field] ?? (requiredFields.includes(field) ? '' : undefined);
+    const read = attempt(field, () => readMachineryInput({ [field]: value }, { partial: true }));
+    if (read) Object.assign(baseInput, read);
+  }
+
+  const siteInput = attempt('currentSiteId', () => {
+    const input = readCurrentSiteIdInput(payload);
+    const ownSiteId = ownSiteFor(auth, input.currentSiteId);
+    if (ownSiteId !== null) input.currentSiteId = ownSiteId;
+    return input;
+  });
+
+  const compliance = {};
+  for (const [docType, key] of Object.entries(DOC_TYPE_PAYLOAD_KEYS)) {
+    const raw = payload.compliance?.[key];
+    if (!isDocEntered(docType, raw)) continue;
+    if (attempt(`compliance.${key}`, () => readComplianceInput(docType, raw))) compliance[key] = raw;
+  }
+
+  return { input: { ...baseInput, ...siteInput }, compliance, errors };
+}
+
+// Saves a validated machine with its audit entry, site assignment, compliance and documents. Runs inside the caller's transaction.
+async function insertMachine({ tenantId, actingUserId, input, compliance, files, savedKeys = [], transaction }) {
+  let created;
+
+  for (let attempt = 1; attempt <= ASSET_ID_GENERATION_ATTEMPTS; attempt += 1) {
+    const assetId = await generateAssetId(tenantId, { transaction });
+    try {
+      created = await repo.create(
+        tenantId,
+        {
+          ...input,
+          assetId,
+          nextServiceHours: input.currentHours + input.serviceIntervalHours,
+          createdBy: actingUserId,
+          updatedBy: actingUserId,
+        },
+        { transaction }
+      );
+      break;
+    } catch (error) {
+      const isLastAttempt = attempt === ASSET_ID_GENERATION_ATTEMPTS;
+      if (!isAssetIdCollision(error) || isLastAttempt) throw error;
+    }
+  }
+
+  await recordCreate(
+    { tenantId, entityType: 'Machinery', entityId: created.id, performedBy: actingUserId, after: created },
+    { transaction }
+  );
+
+  await recordSiteAssignment({
+    tenantId,
+    assetType: 'MACHINERY',
+    assetId: created.assetId,
+    previousSiteId: null,
+    nextSiteId: created.currentSiteId,
+    actingUserId,
+    transaction,
+  });
+
+  await saveComplianceDocuments({
+    tenantId,
+    assetType: 'MACHINERY',
+    assetId: created.assetId,
+    actingUserId,
+    compliance,
+    transaction,
+  });
+
+  await createDocumentsForNewAsset({
+    tenantId,
+    assetType: 'MACHINERY',
+    assetId: created.assetId,
+    actingUserId,
+    files,
+    savedKeys,
+    transaction,
+  });
+
+  return created;
 }
 
 async function createMachine({ tenantId, auth, actingUserId, payload, files }) {
@@ -173,67 +286,17 @@ async function createMachine({ tenantId, auth, actingUserId, payload, files }) {
   const savedKeys = [];
 
   try {
-    const machine = await sequelize.transaction(async (transaction) => {
-      let created;
-
-      for (let attempt = 1; attempt <= ASSET_ID_GENERATION_ATTEMPTS; attempt += 1) {
-        const assetId = await generateAssetId(tenantId, { transaction });
-        try {
-          created = await repo.create(
-            tenantId,
-            {
-              ...input,
-              ...siteInput,
-              assetId,
-              nextServiceHours: input.currentHours + input.serviceIntervalHours,
-              createdBy: actingUserId,
-              updatedBy: actingUserId,
-            },
-            { transaction }
-          );
-          break;
-        } catch (error) {
-          const isLastAttempt = attempt === ASSET_ID_GENERATION_ATTEMPTS;
-          if (!isAssetIdCollision(error) || isLastAttempt) throw error;
-        }
-      }
-
-      await recordCreate(
-        { tenantId, entityType: 'Machinery', entityId: created.id, performedBy: actingUserId, after: created },
-        { transaction }
-      );
-
-      await recordSiteAssignment({
+    const machine = await sequelize.transaction((transaction) =>
+      insertMachine({
         tenantId,
-        assetType: 'MACHINERY',
-        assetId: created.assetId,
-        previousSiteId: null,
-        nextSiteId: created.currentSiteId,
         actingUserId,
-        transaction,
-      });
-
-      await saveComplianceDocuments({
-        tenantId,
-        assetType: 'MACHINERY',
-        assetId: created.assetId,
-        actingUserId,
+        input: { ...input, ...siteInput },
         compliance,
-        transaction,
-      });
-
-      await createDocumentsForNewAsset({
-        tenantId,
-        assetType: 'MACHINERY',
-        assetId: created.assetId,
-        actingUserId,
         files,
         savedKeys,
         transaction,
-      });
-
-      return created;
-    });
+      })
+    );
 
     return toPublic(machine);
   } catch (error) {
@@ -398,4 +461,6 @@ module.exports = {
   getMachineHistory,
   getMachineCosts,
   checkRcplAvailability,
+  validateMachineryCandidate,
+  insertMachine,
 };

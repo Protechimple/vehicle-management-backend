@@ -178,4 +178,14 @@ function mimeOfKey(key) {
   return Object.entries(MIME_EXTENSIONS).find(([, ext]) => ext === extension)?.[0] ?? 'image/jpeg';
 }
 
-module.exports = { listPhotos, uploadPhoto, setCoverPhoto, deletePhoto, getPhotoFile };
+// Each asset's cover photo id, for showing thumbnails in a list: one query for the whole page.
+async function coverPhotoIdsFor(tenantId, assetType, assetIds) {
+  if (assetIds.length === 0) return new Map();
+  const covers = await AssetPhoto.findAll({
+    where: { tenantId, assetType, assetId: assetIds, isCover: true },
+    attributes: ['id', 'assetId'],
+  });
+  return new Map(covers.map((cover) => [cover.assetId, cover.id]));
+}
+
+module.exports = { listPhotos, uploadPhoto, setCoverPhoto, deletePhoto, getPhotoFile, coverPhotoIdsFor };
