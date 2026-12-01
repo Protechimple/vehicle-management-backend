@@ -11,6 +11,7 @@ router.get('/monthly-cost', requirePermission('DASHBOARD', 'VIEW_SUMMARY_METRICS
 router.get('/fleet', requirePermission('DASHBOARD', 'VIEW_SUMMARY_METRICS'), dashboardController.fleet);
 router.get('/maintenance', requirePermission('MAINTENANCE', 'READ'), dashboardController.maintenance);
 router.get('/tyres', requirePermission('TYRE', 'READ'), dashboardController.tyres);
+router.get('/batteries', requirePermission('BATTERY', 'READ'), dashboardController.batteries);
 router.get('/adblue', requirePermission('ADBLUE', 'READ'), dashboardController.adblue);
 router.get('/centring', requirePermission('CENTRING', 'READ'), dashboardController.centring);
 

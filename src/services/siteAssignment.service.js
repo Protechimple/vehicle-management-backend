@@ -1,6 +1,6 @@
 const { Op } = require('sequelize');
 
-const { Maintenance, SiteAssignment, Site, User } = require('../models');
+const { Battery, Maintenance, SiteAssignment, Site, Tyre, User } = require('../models');
 const { resolveAsset } = require('./asset.service');
 const { recordUpdate } = require('./audit.service');
 
@@ -23,6 +23,27 @@ async function moveOpenMaintenance({ tenantId, assetType, assetId, nextSiteId, a
       { tenantId, entityType: 'Maintenance', entityId: job.id, performedBy: actingUserId, before, after: job },
       { transaction }
     );
+  }
+}
+
+// Tyres and batteries fitted on the asset travel with it: their site becomes the asset's new site, so site counts and
+// reports find them where they really are. Their cost stays where it was spent (the fitting was booked at the old site).
+async function moveFittedUnits({ tenantId, assetType, assetId, nextSiteId, actingUserId, transaction }) {
+  if (nextSiteId == null) return;
+  for (const Model of [Tyre, Battery]) {
+    const units = await Model.findAll({
+      where: { tenantId, assetType, assetId, siteId: { [Op.ne]: nextSiteId } },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    for (const unit of units) {
+      const before = unit.toJSON();
+      await unit.update({ siteId: nextSiteId, updatedBy: actingUserId }, { transaction });
+      await recordUpdate(
+        { tenantId, entityType: Model.name, entityId: unit.id, performedBy: actingUserId, before, after: unit },
+        { transaction }
+      );
+    }
   }
 }
 
@@ -58,6 +79,7 @@ async function recordSiteAssignment({
   }
 
   await moveOpenMaintenance({ tenantId, assetType, assetId, nextSiteId, actingUserId, transaction });
+  await moveFittedUnits({ tenantId, assetType, assetId, nextSiteId, actingUserId, transaction });
 }
 
 async function listSiteHistory({ tenantId, auth, assetType, assetId }) {

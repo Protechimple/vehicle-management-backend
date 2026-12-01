@@ -108,7 +108,7 @@ async function assertUomUsable(tenantId, uomId, transaction) {
 async function isOnDraftPurchase(tenantId, itemId, transaction) {
   const lines = await PurchaseItem.count({
     where: { tenantId, itemId },
-    include: [{ model: Purchase, as: 'purchase', attributes: [], required: true, where: { status: 'draft' } }],
+    include: [{ model: Purchase, as: 'purchase', attributes: [], required: true, where: { status: ['draft', 'partially_received'] } }],
     transaction,
   });
   return lines > 0;

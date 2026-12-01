@@ -35,6 +35,7 @@ const FuelCollection = require('./FuelCollection');
 const FuelCollectionContainer = require('./FuelCollectionContainer');
 const SiteFuelStock = require('./SiteFuelStock');
 const FuelStockLedger = require('./FuelStockLedger');
+const FuelStockAdjustment = require('./FuelStockAdjustment');
 const ExternalFuelEntry = require('./ExternalFuelEntry');
 const TyreType = require('./TyreType');
 const TyrePurchase = require('./TyrePurchase');
@@ -267,6 +268,9 @@ SiteFuelStock.belongsTo(Site, { foreignKey: 'siteId', as: 'site' });
 Tenant.hasMany(FuelStockLedger, { foreignKey: 'tenantId', as: 'fuelStockLedger' });
 FuelStockLedger.belongsTo(Site, { foreignKey: 'siteId', as: 'site' });
 
+Tenant.hasMany(FuelStockAdjustment, { foreignKey: 'tenantId', as: 'fuelStockAdjustments' });
+FuelStockAdjustment.belongsTo(Site, { foreignKey: 'siteId', as: 'site' });
+
 Tenant.hasMany(ExternalFuelEntry, { foreignKey: 'tenantId', as: 'externalFuelEntries' });
 ExternalFuelEntry.belongsTo(Site, { foreignKey: 'siteId', as: 'site' });
 
@@ -343,6 +347,7 @@ module.exports = {
   FuelCollectionContainer,
   SiteFuelStock,
   FuelStockLedger,
+  FuelStockAdjustment,
   ExternalFuelEntry,
   TyreType,
   TyrePurchase,

@@ -1,10 +1,14 @@
 const { Transaction, Op, fn, col } = require('sequelize');
 
-const { SiteFuelStock, FuelStockLedger, FuelCollection, FuelTransaction, ExternalFuelEntry } = require('../models');
+const { sequelize, SiteFuelStock, FuelStockLedger, FuelStockAdjustment, FuelCollection, FuelTransaction, ExternalFuelEntry } = require('../models');
 const AppError = require('../utils/AppError');
 const { parseListQuery, parseEnumFilter } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
-const { siteFilterIds, siteCondition } = require('./siteAccess');
+const { siteFilterIds, siteCondition, ownSiteFor } = require('./siteAccess');
+const { requireText, requireNumber, optionalNumber } = require('../utils/validation');
+const { nextSequentialCode } = require('./codeGenerator');
+const { recordCreate } = require('./audit.service');
+const { assertSiteAssignable } = require('./site.service');
 const {
   STORABLE_FUEL_TYPES,
   roundQuantity,
@@ -12,6 +16,8 @@ const {
   roundUnitCost,
   optionalDateFilter,
   siteNamesById,
+  requireBusinessDate,
+  requireStorableFuelType,
 } = require('./fuelCommon');
 
 // A where-clause fragment for the sites asked for, or every site the user covers.
@@ -158,16 +164,18 @@ async function listSiteFuelStock({ tenantId, auth, query }) {
 
 async function referenceLabels(tenantId, entries) {
   const idsOf = (type) => entries.filter((e) => e.referenceType === type).map((e) => e.referenceId);
-  const [collections, issues, external] = await Promise.all([
+  const [collections, issues, external, adjustments] = await Promise.all([
     FuelCollection.findAll({ where: { tenantId, id: idsOf('FUEL_COLLECTION') }, attributes: ['id', 'collectionNumber'] }),
     FuelTransaction.findAll({ where: { tenantId, id: idsOf('FUEL_TRANSACTION') }, attributes: ['id', 'assetType', 'assetId'] }),
     ExternalFuelEntry.findAll({ where: { tenantId, id: idsOf('EXTERNAL_FUEL_ENTRY') }, attributes: ['id', 'vehicleNumber'] }),
+    FuelStockAdjustment.findAll({ where: { tenantId, id: idsOf('FUEL_STOCK_ADJUSTMENT') }, attributes: ['id', 'adjustmentNumber', 'reason'] }),
   ]);
 
   const labels = new Map();
   for (const c of collections) labels.set(`FUEL_COLLECTION:${c.id}`, c.collectionNumber);
   for (const t of issues) labels.set(`FUEL_TRANSACTION:${t.id}`, t.assetId);
   for (const e of external) labels.set(`EXTERNAL_FUEL_ENTRY:${e.id}`, e.vehicleNumber);
+  for (const a of adjustments) labels.set(`FUEL_STOCK_ADJUSTMENT:${a.id}`, `${a.adjustmentNumber} · ${a.reason}`);
   return labels;
 }
 
@@ -209,4 +217,74 @@ async function listFuelLedger({ tenantId, auth, query }) {
   return buildListResponse(data, { page, limit, total: count });
 }
 
-module.exports = { lockSiteStock, postFuelMovement, listSiteFuelStock, listFuelLedger, siteScope };
+// ---------------------------------------------------------------------------------------------------------------------
+// Dip test: set a site's stock of a fuel to the litres measured. The difference goes to the ledger as an ADJUSTMENT:
+//   less than the system  — taken away at the site's average rate (the last litres take whatever value is left)
+//   more than the system  — added at the site's average rate; if it holds none, the rate fuel last came in at; if fuel
+//                           never came to this site, the rate entered. Another site's rate is never used.
+// The system litres the form showed must still be the same when it is saved, so fuel issued meanwhile is never lost.
+
+async function lastInRate(tenantId, siteId, fuelType, transaction) {
+  const last = await FuelStockLedger.findOne({
+    where: { tenantId, siteId, fuelType, direction: 'IN', quantity: { [Op.gt]: 0 } },
+    order: [['entryDate', 'DESC'], ['id', 'DESC']],
+    transaction,
+  });
+  return last ? Number(last.unitCost) : null;
+}
+
+async function createFuelStockAdjustment({ tenantId, auth, actingUserId, payload }) {
+  const ownSiteId = ownSiteFor(auth, payload.siteId);
+  const siteId = ownSiteId !== null ? ownSiteId : requireNumber(payload.siteId, 'Site', { min: 1 });
+  await assertSiteAssignable(tenantId, siteId);
+  const fuelType = requireStorableFuelType(payload.fuelType);
+  const adjustmentDate = requireBusinessDate(payload.adjustmentDate, 'Date');
+  const measured = roundQuantity(requireNumber(payload.measuredQuantity, 'Litres measured', { min: 0 }));
+  const seen = optionalNumber(payload.systemQuantity, 'System litres', { min: 0 });
+  const enteredRate = optionalNumber(payload.unitCost, 'Rate per litre', { min: 0 });
+  const reason = requireText(payload.reason, 'Reason', { max: 500 });
+
+  const id = await sequelize.transaction(async (transaction) => {
+    const stock = await lockSiteStock({ tenantId, siteId, fuelType, transaction });
+    const system = roundQuantity(Number(stock.quantityOnHand));
+    if (seen !== null && roundQuantity(seen) !== system) {
+      throw AppError.conflict(`The ${fuelType} stock changed while you were measuring (it was ${roundQuantity(seen)} L, now it is ${system} L). Check it and save again.`);
+    }
+    const difference = roundQuantity(measured - system);
+    if (difference === 0) throw AppError.badRequest('The litres measured match the stock, so there is nothing to adjust.');
+
+    let unitCost;
+    if (difference > 0) {
+      unitCost = system > 0 ? Number(stock.averageCost) : (await lastInRate(tenantId, siteId, fuelType, transaction)) ?? enteredRate;
+      if (unitCost == null) throw AppError.badRequest(`${fuelType} has never come to this site, so it has no rate here. Enter the rate per litre.`);
+    }
+
+    const adjustmentNumber = await nextSequentialCode(FuelStockAdjustment, 'adjustmentNumber', 'FSA-', { tenantId, transaction });
+    const record = await FuelStockAdjustment.create(
+      { tenantId, adjustmentNumber, siteId, fuelType, adjustmentDate, systemQuantity: system, measuredQuantity: measured, difference, unitCost: 0, totalCost: 0, reason, createdBy: actingUserId },
+      { transaction }
+    );
+    const ledger = await postFuelMovement({
+      tenantId,
+      siteId,
+      fuelType,
+      entryType: 'ADJUSTMENT',
+      direction: difference > 0 ? 'IN' : 'OUT',
+      quantity: Math.abs(difference),
+      unitCost,
+      entryDate: adjustmentDate,
+      referenceType: 'FUEL_STOCK_ADJUSTMENT',
+      referenceId: record.id,
+      createdBy: actingUserId,
+      transaction,
+    });
+    await record.update({ ledgerEntryId: ledger.id, unitCost: Number(ledger.unitCost), totalCost: Number(ledger.totalCost) }, { transaction });
+    await recordCreate({ tenantId, entityType: 'FuelStockAdjustment', entityId: record.id, performedBy: actingUserId, after: record }, { transaction });
+    return record.id;
+  });
+
+  const saved = await FuelStockAdjustment.findOne({ where: { tenantId, id } });
+  return saved.toPublicJSON();
+}
+
+module.exports = { lockSiteStock, postFuelMovement, listSiteFuelStock, listFuelLedger, siteScope, createFuelStockAdjustment };

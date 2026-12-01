@@ -24,26 +24,27 @@ async function assetKeysAtSite(tenantId, siteId) {
 }
 
 // Each vehicle or machine with battery activity: what is fitted now, and how often batteries were fitted and taken off.
+// For a site, only the fittings and removals done at that site count (a vehicle that came from another site does not
+// bring that site's history), and "fitted now" is shown only for vehicles that are at the site now.
 async function assetReport({ tenantId, auth, query }) {
   const siteId = siteFilter(auth, query);
   const eventDate = readDateRange(query);
   const assetType = parseEnumFilter(query.assetType, Battery.ASSET_TYPES, 'Asset type');
 
-  const eventWhere = { tenantId, eventType: ['fitted', 'removed'], ...(eventDate ? { eventDate } : {}), ...(assetType ? { assetType } : {}) };
+  const eventWhere = { tenantId, eventType: ['fitted', 'removed'], ...(siteId ? { siteId } : {}), ...(eventDate ? { eventDate } : {}), ...(assetType ? { assetType } : {}) };
   const [events, fittedNow] = await Promise.all([
     BatteryEvent.findAll({ where: eventWhere, order: [['eventDate', 'ASC'], ['id', 'ASC']] }),
     Battery.findAll({ where: { tenantId, batteryStatus: 'fitted', ...(assetType ? { assetType } : {}) }, order: [['position', 'ASC'], ['id', 'ASC']] }),
   ]);
 
   const keyOf = (r) => `${r.assetType}:${r.assetId}`;
+  const atSiteNow = siteId ? await assetKeysAtSite(tenantId, siteId) : null;
+  const isHereNow = (key) => !atSiteNow || atSiteNow.has(key);
   const keys = new Set(events.map(keyOf));
-  if (!eventDate) for (const b of fittedNow) keys.add(keyOf(b));
-  let allowed = null;
-  if (siteId) allowed = await assetKeysAtSite(tenantId, siteId);
+  if (!eventDate) for (const b of fittedNow) if (isHereNow(keyOf(b))) keys.add(keyOf(b));
 
   const rowsByKey = new Map();
   for (const key of keys) {
-    if (allowed && !allowed.has(key)) continue;
     const [type, ...rest] = key.split(':');
     rowsByKey.set(key, { assetType: type, assetId: rest.join(':'), fittings: 0, removals: 0, toRepair: 0, scrapped: 0, lastChange: null, fittedNow: [], events: [] });
   }
@@ -66,7 +67,7 @@ async function assetReport({ tenantId, auth, query }) {
   }
   for (const b of fittedNow) {
     const row = rowsByKey.get(keyOf(b));
-    if (row) row.fittedNow.push({ id: b.id, batteryCode: b.batteryCode, serialNumber: b.serialNumber, brand: b.brand, modelName: b.modelName, position: b.position, fittedAt: b.fittedAt });
+    if (row && isHereNow(keyOf(b))) row.fittedNow.push({ id: b.id, batteryCode: b.batteryCode, serialNumber: b.serialNumber, brand: b.brand, modelName: b.modelName, position: b.position, fittedAt: b.fittedAt });
   }
 
   const rows = [...rowsByKey.values()];

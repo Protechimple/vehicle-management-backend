@@ -47,7 +47,19 @@ async function receive(req, res) {
     id: req.params.id,
     payload: req.body ?? {},
   });
-  res.status(200).json({ data, message: 'Purchase received — stock has been updated' });
+  const message = data.status === 'partially_received' ? 'Received — the rest of this purchase is still to come' : 'Purchase received — stock has been updated';
+  res.status(200).json({ data, message });
 }
 
-module.exports = { list, get, create, update, receive };
+async function close(req, res) {
+  const data = await purchaseService.closePurchase({
+    tenantId: req.auth.tenantId,
+    auth: req.auth,
+    actingUserId: req.auth.userId,
+    id: req.params.id,
+    payload: req.body ?? {},
+  });
+  res.status(200).json({ data, message: 'Purchase closed — the rest will not be received' });
+}
+
+module.exports = { list, get, create, update, receive, close };

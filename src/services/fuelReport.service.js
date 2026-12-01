@@ -118,6 +118,8 @@ async function siteRegister({ tenantId, auth, query }) {
         received: emptyAmount(),
         issued: emptyAmount(),
         external: emptyAmount(),
+        // Dip-test adjustments: found (+) less lost (−).
+        adjusted: emptyAmount(),
         closing: emptyAmount(),
         collected: { trips: 0, quantity: 0, amount: 0 },
         transitLoss: emptyAmount(),
@@ -136,6 +138,7 @@ async function siteRegister({ tenantId, auth, query }) {
     else if (r.entryType === 'ISSUE_REVERSAL') addTo(row.issued, -r.quantity, -r.value);
     else if (r.entryType === 'EXTERNAL_ISSUE') addTo(row.external, r.quantity, r.value);
     else if (r.entryType === 'EXTERNAL_ISSUE_REVERSAL') addTo(row.external, -r.quantity, -r.value);
+    else if (r.entryType === 'ADJUSTMENT') addTo(row.adjusted, r.direction === 'IN' ? r.quantity : -r.quantity, r.direction === 'IN' ? r.value : -r.value);
   }
   for (const r of collections) {
     const row = rowFor(r.siteId, r.fuelType);
@@ -157,8 +160,8 @@ async function siteRegister({ tenantId, auth, query }) {
 
   for (const row of rows.values()) {
     row.closing = {
-      quantity: roundQuantity(row.opening.quantity + row.received.quantity - row.issued.quantity - row.external.quantity),
-      value: roundMoney(row.opening.value + row.received.value - row.issued.value - row.external.value),
+      quantity: roundQuantity(row.opening.quantity + row.received.quantity - row.issued.quantity - row.external.quantity + row.adjusted.quantity),
+      value: roundMoney(row.opening.value + row.received.value - row.issued.value - row.external.value + row.adjusted.value),
     };
   }
 

@@ -11,9 +11,15 @@ CentringEntryLine.init(
     itemId: { type: DataTypes.INTEGER.UNSIGNED, allowNull: false, references: { model: 'centring_items', key: 'id' } },
     direction: { type: DataTypes.ENUM('in', 'out'), allowNull: false, defaultValue: 'in' },
     quantity: { type: DataTypes.DECIMAL(14, 3), allowNull: false },
+    // Dispatches: how much of the quantity sent arrived, and that part's share of the amount. The rest is missing.
+    receivedQuantity: { type: DataTypes.DECIMAL(14, 3), allowNull: true },
     unitPrice: { type: DataTypes.DECIMAL(14, 4), allowNull: false, defaultValue: 0 },
     taxPercent: { type: DataTypes.DECIMAL(5, 2), allowNull: false, defaultValue: 0 },
     amount: { type: DataTypes.DECIMAL(14, 2), allowNull: false, defaultValue: 0 },
+    receivedAmount: { type: DataTypes.DECIMAL(14, 2), allowNull: true },
+    shortageNote: { type: DataTypes.STRING(255), allowNull: true },
+    // Scrap: what this item is worth as scrap.
+    scrapValue: { type: DataTypes.DECIMAL(14, 2), allowNull: true },
   },
   { sequelize, modelName: 'CentringEntryLine', tableName: 'centring_entry_lines', timestamps: false }
 );

@@ -31,6 +31,11 @@ async function tyres(req, res) {
   res.status(200).json({ data, message: 'Tyre summary retrieved' });
 }
 
+async function batteries(req, res) {
+  const data = await moduleService.getBatterySummary(read(req));
+  res.status(200).json({ data, message: 'Battery summary retrieved' });
+}
+
 async function adblue(req, res) {
   const data = await moduleService.getAdBlueSummary(read(req));
   res.status(200).json({ data, message: 'AdBlue summary retrieved' });
@@ -41,4 +46,4 @@ async function centring(req, res) {
   res.status(200).json({ data, message: 'Centring summary retrieved' });
 }
 
-module.exports = { summary, monthlyCost, fleet, maintenance, tyres, adblue, centring };
+module.exports = { summary, monthlyCost, fleet, maintenance, tyres, batteries, adblue, centring };

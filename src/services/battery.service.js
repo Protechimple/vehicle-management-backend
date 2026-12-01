@@ -1,4 +1,4 @@
-const { Op, Transaction, UniqueConstraintError, fn, col } = require('sequelize');
+const { Op, QueryTypes, Transaction, UniqueConstraintError, fn, col } = require('sequelize');
 
 const { sequelize, Battery, BatteryEvent, Vehicle, Machinery, User } = require('../models');
 const AppError = require('../utils/AppError');
@@ -586,6 +586,33 @@ async function deleteBattery({ tenantId, auth, actingUserId, id, confirmation })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Cost per vehicle or machine, the same way as tyres: a battery's price goes to the asset it was first fitted to, and a
+// repair goes to the asset the battery last came off before it.
+
+async function assetBatteryCost({ tenantId, assetType, assetId }) {
+  const [row] = await sequelize.query(
+    `SELECT
+       (SELECT COALESCE(SUM(b.purchase_cost), 0)
+          FROM batteries b
+          JOIN battery_events f ON f.id = (
+                 SELECT f2.id FROM battery_events f2
+                  WHERE f2.tenant_id = b.tenant_id AND f2.battery_id = b.id AND f2.event_type = 'fitted'
+                  ORDER BY f2.event_date, f2.id LIMIT 1)
+         WHERE b.tenant_id = :tenantId AND f.asset_type = :assetType AND f.asset_id = :assetId) AS bought,
+       (SELECT COALESCE(SUM(r.amount), 0)
+          FROM battery_events r
+          JOIN battery_events x ON x.id = (
+                 SELECT x2.id FROM battery_events x2
+                  WHERE x2.tenant_id = r.tenant_id AND x2.battery_id = r.battery_id AND x2.event_type = 'removed'
+                    AND (x2.event_date < r.event_date OR (x2.event_date = r.event_date AND x2.id < r.id))
+                  ORDER BY x2.event_date DESC, x2.id DESC LIMIT 1)
+         WHERE r.tenant_id = :tenantId AND r.event_type = 'repaired' AND x.asset_type = :assetType AND x.asset_id = :assetId) AS repaired`,
+    { replacements: { tenantId, assetType, assetId }, type: QueryTypes.SELECT }
+  );
+  return roundMoney(Number(row?.bought ?? 0) + Number(row?.repaired ?? 0));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Lists
 
 async function batteryWhere(tenantId, auth, query) {
@@ -704,6 +731,7 @@ module.exports = {
   summary,
   getBattery,
   listEvents,
+  assetBatteryCost,
   // shared with the report service
   siteFilter,
   decorateEvents,

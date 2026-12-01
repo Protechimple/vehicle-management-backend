@@ -18,4 +18,14 @@ async function ledger(req, res) {
   res.status(200).json({ ...response, message: 'Fuel stock movements retrieved' });
 }
 
-module.exports = { list, ledger };
+async function adjust(req, res) {
+  const data = await fuelStockService.createFuelStockAdjustment({
+    tenantId: req.auth.tenantId,
+    auth: req.auth,
+    actingUserId: req.auth.userId,
+    payload: req.body ?? {},
+  });
+  res.status(201).json({ data, message: `Fuel stock adjusted to the litres measured (${data.adjustmentNumber})` });
+}
+
+module.exports = { list, ledger, adjust };

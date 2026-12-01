@@ -1,7 +1,9 @@
 const { DataTypes, Model } = require('sequelize');
 const { sequelize } = require('../config/database');
 
-const STOCK_TRANSFER_STATUSES = ['in_transit', 'completed'];
+// The stock leaves the sending site on dispatch (in_transit) and reaches the other site when received (completed).
+// A cancelled transfer returned its stock to the sending site.
+const STOCK_TRANSFER_STATUSES = ['in_transit', 'completed', 'cancelled'];
 
 class StockTransfer extends Model {
   toPublicJSON() {
@@ -14,6 +16,8 @@ class StockTransfer extends Model {
       dispatchedBy: this.dispatchedBy,
       receivedBy: this.receivedBy,
       receivedAt: this.receivedAt,
+      receivedDate: this.receivedDate,
+      cancelledAt: this.cancelledAt,
       status: this.status,
       remarks: this.remarks,
       createdAt: this.createdAt,
@@ -66,6 +70,9 @@ StockTransfer.init(
       type: DataTypes.DATE,
       allowNull: true,
     },
+    receivedDate: { type: DataTypes.DATEONLY, allowNull: true },
+    cancelledAt: { type: DataTypes.DATE, allowNull: true },
+    cancelledBy: { type: DataTypes.INTEGER.UNSIGNED, allowNull: true, references: { model: 'users', key: 'id' } },
     status: {
       type: DataTypes.ENUM(...STOCK_TRANSFER_STATUSES),
       allowNull: false,

@@ -28,22 +28,19 @@ async function previewOldestFirstCost({ tenantId, siteId, itemId, quantity }) {
   return { totalCost: total, unitCost: quantity > 0 ? roundMoney(total / quantity) : 0 };
 }
 
-async function latestUnitCost({ tenantId, siteId, itemId }) {
-  const order = [['receivedAt', 'DESC'], ['id', 'DESC']];
-
-  const atSite = await StockBatch.findOne({ where: { tenantId, siteId, itemId }, order });
-  if (atSite) return Number(atSite.unitCost);
-
-  const anywhere = await StockBatch.findOne({ where: { tenantId, itemId }, order });
-  if (anywhere) return Number(anywhere.unitCost);
-
-  const lastPurchase = await InventoryTransaction.findOne({
-    where: { tenantId, itemId, transactionType: 'PURCHASE_RECEIPT' },
-    order: [['transactionAt', 'DESC'], ['id', 'DESC']],
+// The rate stock found at a site is valued at: the average of what the site holds; if it holds none, the cost of the
+// last stock that came to it. Null when the item never came to this site — another site's price is never used.
+async function siteRate({ tenantId, siteId, itemId, transaction }) {
+  const held = await StockBatch.findAll({
+    where: { tenantId, siteId, itemId, remainingQuantity: { [Op.gt]: 0 } },
+    attributes: ['remainingQuantity', 'unitCost'],
+    transaction,
   });
-  if (lastPurchase) return Number(lastPurchase.unitCost);
+  const quantity = held.reduce((sum, b) => sum + Number(b.remainingQuantity), 0);
+  if (quantity > 0) return Math.round((held.reduce((sum, b) => sum + Number(b.remainingQuantity) * Number(b.unitCost), 0) / quantity) * 10000) / 10000;
 
-  return 0;
+  const last = await StockBatch.findOne({ where: { tenantId, siteId, itemId }, order: [['receivedAt', 'DESC'], ['id', 'DESC']], transaction });
+  return last ? Number(last.unitCost) : null;
 }
 
 function keyOf({ siteId, itemId }) {
@@ -103,4 +100,4 @@ async function costSummaryForBalances(tenantId, balances) {
   return summaries;
 }
 
-module.exports = { previewOldestFirstCost, latestUnitCost, costSummaryForBalances, keyOf };
+module.exports = { previewOldestFirstCost, siteRate, costSummaryForBalances, keyOf };

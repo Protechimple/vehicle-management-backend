@@ -2,9 +2,10 @@ const { DataTypes, Model } = require('sequelize');
 const { sequelize } = require('../config/database');
 
 const STORABLE_FUEL_TYPES = ['Diesel', 'Petrol'];
-const ENTRY_TYPES = ['RECEIPT', 'ISSUE', 'ISSUE_REVERSAL', 'EXTERNAL_ISSUE', 'EXTERNAL_ISSUE_REVERSAL'];
+// ADJUSTMENT: a dip test found more or less than the system held.
+const ENTRY_TYPES = ['RECEIPT', 'ISSUE', 'ISSUE_REVERSAL', 'EXTERNAL_ISSUE', 'EXTERNAL_ISSUE_REVERSAL', 'ADJUSTMENT'];
 const DIRECTIONS = ['IN', 'OUT'];
-const REFERENCE_TYPES = ['FUEL_COLLECTION', 'FUEL_TRANSACTION', 'EXTERNAL_FUEL_ENTRY'];
+const REFERENCE_TYPES = ['FUEL_COLLECTION', 'FUEL_TRANSACTION', 'EXTERNAL_FUEL_ENTRY', 'FUEL_STOCK_ADJUSTMENT'];
 
 class FuelStockLedger extends Model {
   toPublicJSON() {
