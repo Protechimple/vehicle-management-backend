@@ -9,15 +9,16 @@ const {
   StockBalance,
 } = require('../models');
 const AppError = require('../utils/AppError');
-const { optionalText, requireNumber, optionalNumber, requireDateOnly } = require('../utils/validation');
+const { optionalText, requireNumber, optionalNumber } = require('../utils/validation');
 const { parseListQuery, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
 const { createTenantScopedRepository } = require('./tenantScopedRepository');
 const { nextSequentialCode } = require('./codeGenerator');
 const { recordCreate } = require('./audit.service');
 const { scopeToSite, assertSiteAllowed, ownSiteFor } = require('./siteAccess');
-const { postInventoryTransaction } = require('./inventoryTransaction.service');
-const { latestUnitCost } = require('./stockBatch.service');
+const { postInventoryTransaction, postingTime } = require('./inventoryTransaction.service');
+const { siteRate } = require('./stockBatch.service');
+const { requireBusinessDate } = require('./fuelCommon');
 
 const repo = createTenantScopedRepository(StockAdjustment);
 
@@ -53,7 +54,7 @@ function isAdjustmentNumberCollision(error) {
 
 function readAdjustmentInput(payload) {
   return {
-    adjustmentDate: requireDateOnly(payload.adjustmentDate, 'Adjustment date'),
+    adjustmentDate: requireBusinessDate(payload.adjustmentDate, 'Adjustment date'),
     reason: optionalText(payload.reason, 'Reason', { max: 2000 }),
   };
 }
@@ -62,7 +63,11 @@ function readAdjustmentItemInput(raw, index) {
   const label = `Item ${index + 1}`;
   return {
     itemId: requireNumber(raw?.itemId, `${label}: item`, { min: 1 }),
-    countedQuantity: requireNumber(raw?.countedQuantity, `${label}: counted quantity`, { min: 0 }),
+    countedQuantity: Math.round(requireNumber(raw?.countedQuantity, `${label}: counted quantity`, { min: 0 }) * 1000) / 1000,
+    // What the form showed as the system quantity when the count was entered, to catch stock that moved meanwhile.
+    systemQuantity: optionalNumber(raw?.systemQuantity, `${label}: system quantity`, { min: 0 }),
+    // A rate, needed only for stock found of an item that never came to this site.
+    unitCost: optionalNumber(raw?.unitCost, `${label}: rate`, { min: 0 }),
   };
 }
 
@@ -108,6 +113,9 @@ async function getStockAdjustment({ tenantId, auth, id }) {
   return toPublic(adjustment);
 }
 
+// A stock count sets each item's stock at a site to what was counted. The system quantity it is compared with is read
+// when the count is saved, and must still be what the form showed, so stock that moved while counting is never lost.
+// Shortages are taken oldest first (FIFO); stock found is valued at this site's own rate, never another site's.
 async function createStockAdjustment({ tenantId, auth, actingUserId, payload }) {
   const ownSiteId = ownSiteFor(auth, payload.siteId);
   const siteId = ownSiteId !== null ? ownSiteId : optionalNumber(payload.siteId, 'Site', { min: 1 });
@@ -116,36 +124,14 @@ async function createStockAdjustment({ tenantId, auth, actingUserId, payload }) 
   const input = readAdjustmentInput(payload);
   const itemsInput = readAdjustmentItemsInput(payload.items);
 
-  const lines = [];
+  const items = [];
   const itemIdsSeen = new Set();
   for (const [index, line] of itemsInput.entries()) {
     if (itemIdsSeen.has(line.itemId)) {
       throw AppError.badRequest(`Item ${index + 1}: this item is already on this adjustment. Enter one counted quantity per item.`);
     }
     itemIdsSeen.add(line.itemId);
-
-    const item = await assertItemUsable(tenantId, line.itemId);
-
-    const balance = await StockBalance.findOne({ where: { tenantId, siteId, itemId: line.itemId } });
-    if (!balance || !(Number(balance.availableQuantity) > 0)) {
-      throw AppError.badRequest(`Item ${index + 1}: this item has no available stock at the selected site`);
-    }
-
-    const systemQuantity = Number(balance.quantityOnHand);
-    const adjustmentQuantity = Math.round((line.countedQuantity - systemQuantity) * 1000) / 1000;
-    const unitCost =
-      adjustmentQuantity > 0
-        ? await latestUnitCost({ tenantId, siteId, itemId: line.itemId })
-        : Number(balance.averageUnitCost);
-
-    lines.push({
-      itemId: line.itemId,
-      uomId: item.baseUomId,
-      systemQuantity,
-      countedQuantity: line.countedQuantity,
-      adjustmentQuantity,
-      unitCost,
-    });
+    items.push(await assertItemUsable(tenantId, line.itemId));
   }
 
   const adjustment = await sequelize.transaction(async (transaction) => {
@@ -165,33 +151,53 @@ async function createStockAdjustment({ tenantId, auth, actingUserId, payload }) 
       }
     }
 
-    for (const line of lines) {
+    const transactionAt = postingTime(input.adjustmentDate);
+    for (const [index, line] of itemsInput.entries()) {
+      const item = items[index];
+      const balance = await StockBalance.findOne({ where: { tenantId, siteId, itemId: line.itemId }, transaction });
+      const systemQuantity = balance ? Number(balance.quantityOnHand) : 0;
+      const changedMessage = (now) =>
+        `${item.itemName}: the stock changed while you were counting (it was ${line.systemQuantity ?? systemQuantity}, now it is ${now}). Check it and save again.`;
+      if (line.systemQuantity !== null && Math.round(line.systemQuantity * 1000) !== Math.round(systemQuantity * 1000)) {
+        throw AppError.conflict(changedMessage(systemQuantity));
+      }
+
+      const adjustmentQuantity = Math.round((line.countedQuantity - systemQuantity) * 1000) / 1000;
+      let unitCost = balance ? Number(balance.averageUnitCost) : 0;
+      if (adjustmentQuantity > 0) {
+        const rate = (await siteRate({ tenantId, siteId, itemId: line.itemId, transaction })) ?? line.unitCost;
+        if (rate == null) {
+          throw AppError.badRequest(`${item.itemName} has never been at this site, so it has no rate here. Enter its rate on the count.`);
+        }
+        unitCost = rate;
+      }
+
       const adjustmentItem = await StockAdjustmentItem.create(
-        { tenantId, adjustmentId: created.id, ...line },
+        { tenantId, adjustmentId: created.id, itemId: line.itemId, uomId: item.baseUomId, systemQuantity, countedQuantity: line.countedQuantity, adjustmentQuantity, unitCost },
         { transaction }
       );
-
-      if (line.adjustmentQuantity === 0) continue;
+      if (adjustmentQuantity === 0) continue;
 
       const posted = await postInventoryTransaction({
         tenantId,
         siteId,
         itemId: line.itemId,
-        uomId: line.uomId,
+        uomId: item.baseUomId,
         transactionType: 'ADJUSTMENT',
-        direction: line.adjustmentQuantity > 0 ? 'IN' : 'OUT',
-        quantity: Math.abs(line.adjustmentQuantity),
-        unitCost: line.unitCost,
+        direction: adjustmentQuantity > 0 ? 'IN' : 'OUT',
+        quantity: Math.abs(adjustmentQuantity),
+        unitCost,
         referenceType: 'STOCK_ADJUSTMENT_ITEM',
         referenceId: adjustmentItem.id,
+        transactionAt,
         createdBy: actingUserId,
         transaction,
+        // Checked again under the stock lock: if anything moved since it was read above, nothing is saved.
+        expectedOnHand: systemQuantity,
+        changedMessage: changedMessage('different'),
       });
 
-      await adjustmentItem.update(
-        { inventoryTransactionId: posted.id, unitCost: Number(posted.unitCost) },
-        { transaction }
-      );
+      await adjustmentItem.update({ inventoryTransactionId: posted.id, unitCost: Number(posted.unitCost) }, { transaction });
     }
 
     await recordCreate(

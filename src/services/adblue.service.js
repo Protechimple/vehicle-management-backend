@@ -116,19 +116,61 @@ function costOfLitres(litres, stock) {
   return roundMoney(litres * averageRate(stock));
 }
 
+// Every filling at a site is costed again from scratch, in date order: purchases add litres and value, and each filling
+// takes its litres at the site's average rate at that point. So a purchase entered late or corrected, or a filling
+// changed or deleted, puts every later filling at the right rate — nothing is left on the stock that belongs to a
+// filling. Refused if at any point a filling would take more than the site held on that date.
+async function recostSite(tenantId, siteId, transaction, { dryRun = false } = {}) {
+  const where = { tenantId, siteId, status: 'active' };
+  const [purchases, fillings] = await Promise.all([
+    AdBluePurchase.findAll({ where, transaction }),
+    AdBlueFilling.findAll({ where, transaction, lock: dryRun ? undefined : Transaction.LOCK.UPDATE }),
+  ]);
+  const events = [
+    ...purchases.map((p) => ({ kind: 'purchase', date: p.purchaseDate, at: p.createdAt, id: p.id, record: p })),
+    ...fillings.map((f) => ({ kind: 'filling', date: f.fillingDate, at: f.createdAt, id: f.id, record: f })),
+  ];
+  // By date; on the same date, what was bought that day counts before that day's fillings; then in the order entered.
+  events.sort(
+    (a, b) =>
+      (a.date < b.date ? -1 : a.date > b.date ? 1 : 0) ||
+      (a.kind === b.kind ? 0 : a.kind === 'purchase' ? -1 : 1) ||
+      new Date(a.at) - new Date(b.at) ||
+      a.id - b.id
+  );
+
+  const stock = { quantity: 0, value: 0 };
+  const changes = [];
+  for (const e of events) {
+    const r = e.record;
+    if (e.kind === 'purchase') {
+      stock.quantity = roundQuantity(stock.quantity + Number(r.quantity));
+      stock.value = roundMoney(stock.value + Number(r.totalCost));
+      continue;
+    }
+    const litres = Number(r.quantity);
+    if (litres > stock.quantity + 0.0005) {
+      const [y, m, d] = String(r.fillingDate).split('-').map(Number);
+      const when = new Date(y, m - 1, d).toLocaleDateString('en-IN', { dateStyle: 'medium' });
+      throw AppError.conflict(`On ${when} only ${formatLitres(stock.quantity)} of AdBlue was at this site, but a filling that day takes ${formatLitres(litres)}. Change the dates or quantities so the stock never goes below zero.`);
+    }
+    // As when a filling is entered: the site's average rate, and the litres' share of the value (the last litres take
+    // whatever value is left).
+    const totalCost = costOfLitres(litres, stock);
+    const ratePerLitre = averageRate(stock);
+    stock.quantity = roundQuantity(stock.quantity - litres);
+    stock.value = roundMoney(stock.value - totalCost);
+    if (Math.abs(Number(r.totalCost) - totalCost) > 0.004 || Math.abs(Number(r.ratePerLitre) - ratePerLitre) > 0.00005) {
+      changes.push({ id: r.id, fillingDate: r.fillingDate, from: Number(r.totalCost), to: totalCost });
+      if (!dryRun) await r.update({ totalCost, ratePerLitre }, { transaction, hooks: false });
+    }
+  }
+  return changes;
+}
+
 function assertEnoughStock(litres, available) {
   if (litres > available) {
     throw AppError.conflict(`Not enough AdBlue at this site — ${formatLitres(available)} available.`);
-  }
-}
-
-function assertPurchaseChangeAllowed(stock, record, nextQuantity, nextCost) {
-  const remaining = roundQuantity(stock.quantity - Number(record.quantity) + nextQuantity);
-  if (remaining < 0) {
-    throw AppError.conflict(`AdBlue from this purchase has already been filled. Only ${formatLitres(stock.quantity)} is left at this site, so this change would take stock below zero.`);
-  }
-  if (roundMoney(stock.value - Number(record.totalCost) + nextCost) < 0) {
-    throw AppError.conflict("Fillings have already been charged at this purchase's rate, so this change would take the stock value below zero. Delete those fillings first.");
   }
 }
 
@@ -188,6 +230,7 @@ async function createPurchase({ tenantId, auth, actingUserId, payload }) {
   const record = await sequelize.transaction(async (transaction) => {
     await lockActiveSite(tenantId, siteId, transaction);
     const created = await purchaseRepo.create(tenantId, { ...input, siteId, createdBy: actingUserId, updatedBy: actingUserId }, { transaction });
+    await recostSite(tenantId, siteId, transaction);
     await recordCreate({ tenantId, entityType: 'AdBluePurchase', entityId: created.id, performedBy: actingUserId, after: created }, { transaction });
     return created;
   });
@@ -204,11 +247,10 @@ async function updatePurchase({ tenantId, auth, actingUserId, id, payload }) {
     const locked = await purchaseRepo.findByPk(tenantId, id, { transaction, lock: Transaction.LOCK.UPDATE });
     assertActive(locked, 'purchase');
 
-    const stock = await stockAtSite(tenantId, siteId, transaction);
-    assertPurchaseChangeAllowed(stock, locked, input.quantity, input.totalCost);
-
     const before = locked.toJSON();
     await locked.update({ ...input, updatedBy: actingUserId }, { transaction });
+    // Every filling at this site is costed again, so a corrected rate reaches the fillings that used this purchase.
+    await recostSite(tenantId, siteId, transaction);
     await recordUpdate({ tenantId, entityType: 'AdBluePurchase', entityId: locked.id, performedBy: actingUserId, before, after: locked }, { transaction });
     return locked;
   });
@@ -225,10 +267,8 @@ async function deletePurchase({ tenantId, auth, actingUserId, id, confirmation }
     const locked = await purchaseRepo.findByPk(tenantId, id, { transaction, lock: Transaction.LOCK.UPDATE });
     assertActive(locked, 'purchase');
 
-    const stock = await stockAtSite(tenantId, siteId, transaction);
-    assertPurchaseChangeAllowed(stock, locked, 0, 0);
-
     await locked.update({ status: 'archived', archivedAt: new Date(), archivedBy: actingUserId }, { transaction });
+    await recostSite(tenantId, siteId, transaction);
     await recordArchive({ tenantId, entityType: 'AdBluePurchase', entityId: locked.id, performedBy: actingUserId }, { transaction });
     return locked;
   });
@@ -340,24 +380,13 @@ async function createFilling({ tenantId, auth, actingUserId, payload }) {
       },
       { transaction }
     );
+    // Costed again in date order: a filling dated earlier than others takes the rate of its own date.
+    await recostSite(tenantId, siteId, transaction);
     await recordCreate({ tenantId, entityType: 'AdBlueFilling', entityId: created.id, performedBy: actingUserId, after: created }, { transaction });
     return created;
   });
 
   return getFilling({ tenantId, auth, id: record.id });
-}
-
-// Extra litres are charged at the site's current rate; litres taken off go back at the rate this filling was charged.
-function recalculateFillingCost(record, quantity, stock) {
-  const currentCost = Number(record.totalCost);
-  const currentRate = Number(record.ratePerLitre);
-  const extra = roundQuantity(quantity - Number(record.quantity));
-
-  if (extra === 0) return { ratePerLitre: currentRate, totalCost: currentCost };
-  if (extra < 0) return { ratePerLitre: currentRate, totalCost: roundMoney(quantity * currentRate) };
-
-  const totalCost = roundMoney(currentCost + costOfLitres(extra, stock));
-  return { ratePerLitre: roundUnitCost(totalCost / quantity), totalCost };
 }
 
 async function updateFilling({ tenantId, auth, actingUserId, id, payload }) {
@@ -378,7 +407,8 @@ async function updateFilling({ tenantId, auth, actingUserId, id, payload }) {
     assertEnoughStock(quantity, roundQuantity(stock.quantity + Number(locked.quantity)));
 
     const before = locked.toJSON();
-    await locked.update({ ...asset, fillingDate, quantity, ...recalculateFillingCost(locked, quantity, stock), updatedBy: actingUserId }, { transaction });
+    await locked.update({ ...asset, fillingDate, quantity, updatedBy: actingUserId }, { transaction });
+    await recostSite(tenantId, current.siteId, transaction);
     await recordUpdate({ tenantId, entityType: 'AdBlueFilling', entityId: locked.id, performedBy: actingUserId, before, after: locked }, { transaction });
   });
 
@@ -395,6 +425,7 @@ async function deleteFilling({ tenantId, auth, actingUserId, id, confirmation })
     assertActive(locked, 'filling');
 
     await locked.update({ status: 'archived', archivedAt: new Date(), archivedBy: actingUserId }, { transaction });
+    await recostSite(tenantId, siteId, transaction);
     await recordArchive({ tenantId, entityType: 'AdBlueFilling', entityId: locked.id, performedBy: actingUserId }, { transaction });
     return locked;
   });
@@ -494,4 +525,5 @@ module.exports = {
   deleteFilling,
   getOverview,
   getReports,
+  recostSite,
 };

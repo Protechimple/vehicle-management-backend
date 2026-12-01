@@ -1,6 +1,6 @@
-const { Op, Transaction } = require('sequelize');
+const { Op, Transaction, QueryTypes } = require('sequelize');
 
-const { InventoryTransaction, StockBalance, StockBatch, StockBatchMovement } = require('../models');
+const { sequelize, InventoryTransaction, StockBalance, StockBatch, StockBatchMovement, Item } = require('../models');
 const AppError = require('../utils/AppError');
 const { nextSequentialCode } = require('./codeGenerator');
 
@@ -21,6 +21,28 @@ const round = (value, places) => {
 };
 const roundQuantity = (value) => round(value, 3);
 const roundMoney = (value) => round(value, 2);
+const roundUnitCost = (value) => round(value, 4);
+
+// A posting's value with its sign: what came in adds, what went out takes away. An adjustment's direction is on its line.
+const SIGNED_VALUE = `CASE WHEN t.transaction_type IN ('ISSUE', 'TRANSFER_OUT') THEN -t.total_cost
+                         WHEN t.transaction_type = 'ADJUSTMENT' THEN SIGN(sai.adjustment_quantity) * t.total_cost
+                         ELSE t.total_cost END`;
+const SIGNED_JOIN = `LEFT JOIN stock_adjustment_items sai
+                       ON t.transaction_type = 'ADJUSTMENT' AND t.reference_type = 'STOCK_ADJUSTMENT_ITEM' AND sai.id = t.reference_id`;
+
+// The value of stock held, by site and item, from the ledger — the same figures the Stock Register adds up, so the
+// Stock page and the register always agree. Map of "siteId:itemId" -> value.
+async function ledgerValues(tenantId, pairs, transaction) {
+  if (pairs.length === 0) return new Map();
+  const rows = await sequelize.query(
+    `SELECT t.site_id AS siteId, t.item_id AS itemId, SUM(${SIGNED_VALUE}) AS value
+       FROM inventory_transactions t ${SIGNED_JOIN}
+      WHERE t.tenant_id = :tenantId AND t.status = 'posted' AND (t.site_id, t.item_id) IN (:pairs)
+      GROUP BY t.site_id, t.item_id`,
+    { replacements: { tenantId, pairs: pairs.map((p) => [p.siteId, p.itemId]) }, type: QueryTypes.SELECT, transaction }
+  );
+  return new Map(rows.map((r) => [`${r.siteId}:${r.itemId}`, roundMoney(Number(r.value))]));
+}
 
 async function generateTransactionNumber(tenantId, { transaction } = {}) {
   return nextSequentialCode(InventoryTransaction, 'transactionNumber', TRANSACTION_NUMBER_PREFIX, { tenantId, transaction });
@@ -69,7 +91,32 @@ async function alignBatchesWithBalance({ tenantId, key, quantityOnHand, averageC
   }
 }
 
-async function consumeOldestBatches({ tenantId, key, quantity, fallbackUnitCost, transaction }) {
+// The local calendar day of a moment, as YYYY-MM-DD.
+function dayOf(moment) {
+  const d = new Date(moment);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+// The day each batch reached this site: the day of the posting that brought it here (a transfer keeps its original
+// receivedAt for oldest-first order, but it reached this site when the transfer was received).
+async function arrivalDays(tenantId, batches, transaction) {
+  const ids = [...new Set(batches.map((b) => b.inventoryTransactionId).filter(Boolean))];
+  const postings = ids.length ? await InventoryTransaction.findAll({ where: { tenantId, id: ids }, attributes: ['id', 'transactionAt'], transaction }) : [];
+  const postedAt = new Map(postings.map((p) => [Number(p.id), p.transactionAt]));
+  return new Map(batches.map((b) => [b.id, dayOf(postedAt.get(Number(b.inventoryTransactionId)) ?? b.receivedAt)]));
+}
+
+// Stock taken out on a date can only be stock that was at the site on that date. Stock that arrived later is skipped;
+// if what was there is not enough, nothing is taken and the posting is refused.
+class StockNotThereYet extends Error {
+  constructor(availableThen, day) {
+    super('stock not there yet');
+    this.availableThen = availableThen;
+    this.day = day;
+  }
+}
+
+async function consumeOldestBatches({ tenantId, key, quantity, fallbackUnitCost, transactionAt, transaction }) {
   const batches = await StockBatch.findAll({
     where: { tenantId, ...key, remainingQuantity: { [Op.gt]: 0 } },
     order: [['receivedAt', 'ASC'], ['id', 'ASC']],
@@ -77,9 +124,17 @@ async function consumeOldestBatches({ tenantId, key, quantity, fallbackUnitCost,
     lock: Transaction.LOCK.UPDATE,
   });
 
+  const day = dayOf(transactionAt);
+  const arrived = await arrivalDays(tenantId, batches, transaction);
+  const usable = batches.filter((b) => arrived.get(b.id) <= day);
+  if (usable.length < batches.length) {
+    const availableThen = roundQuantity(usable.reduce((sum, b) => sum + Number(b.remainingQuantity), 0));
+    if (availableThen + QUANTITY_EPSILON < quantity) throw new StockNotThereYet(availableThen, day);
+  }
+
   const pieces = [];
   let left = quantity;
-  for (const batch of batches) {
+  for (const batch of usable) {
     if (left <= QUANTITY_EPSILON) break;
     const available = Number(batch.remainingQuantity);
     const take = roundQuantity(Math.min(available, left));
@@ -185,6 +240,12 @@ async function postInventoryTransaction({
   remarks = null,
   createdBy,
   transaction,
+  // When given, the stock on hand must still be exactly this when the posting takes its lock (a stock count checks the
+  // quantity it was worked out from); otherwise `changedMessage` is the error.
+  expectedOnHand = null,
+  changedMessage = null,
+  // For an IN posting: the exact value it carries, when it must match another posting (a transfer's two ends).
+  totalCostOverride = null,
 }) {
   if (direction !== 'IN' && direction !== 'OUT') {
     throw new Error(`postInventoryTransaction: direction must be "IN" or "OUT", got "${direction}"`);
@@ -206,6 +267,10 @@ async function postInventoryTransaction({
   const existingAverageCost = balance ? Number(balance.averageUnitCost) : 0;
   const existingReserved = balance ? Number(balance.reservedQuantity) : 0;
 
+  if (expectedOnHand !== null && roundQuantity(existingQuantity) !== roundQuantity(expectedOnHand)) {
+    throw AppError.conflict(changedMessage ?? 'The stock changed while this was being entered. Check it and save again.');
+  }
+
   const delta = direction === 'IN' ? quantity : -quantity;
   const nextQuantity = roundQuantity(existingQuantity + delta);
 
@@ -218,7 +283,17 @@ async function postInventoryTransaction({
   let pieces;
 
   if (direction === 'OUT') {
-    pieces = await consumeOldestBatches({ tenantId, key, quantity, fallbackUnitCost: existingAverageCost, transaction });
+    try {
+      pieces = await consumeOldestBatches({ tenantId, key, quantity, fallbackUnitCost: existingAverageCost, transactionAt, transaction });
+    } catch (error) {
+      if (!(error instanceof StockNotThereYet)) throw error;
+      const item = await Item.findOne({ where: { tenantId, id: itemId }, attributes: ['itemName'], transaction });
+      const [y, m, d] = error.day.split('-').map(Number);
+      const when = new Date(y, m - 1, d).toLocaleDateString('en-IN', { dateStyle: 'medium' });
+      throw AppError.conflict(
+        `On ${when} only ${error.availableThen} of ${item?.itemName ?? 'this item'} was at this site. Stock that arrived later can't be used on an earlier date — use a later date, or first remove the later entries that used the earlier stock.`
+      );
+    }
   } else {
     pieces = [];
     let left = quantity;
@@ -237,11 +312,19 @@ async function postInventoryTransaction({
     }
   }
 
-  const totalCost = roundMoney(pieces.reduce((sum, p) => sum + p.quantity * p.unitCost, 0));
-  const entryUnitCost = roundMoney(totalCost / quantity);
+  let totalCost = roundMoney(pieces.reduce((sum, p) => sum + p.quantity * p.unitCost, 0));
+  if (direction === 'OUT' && nextQuantity === 0) {
+    // The last of an item at a site takes exactly the value its ledger still holds, so no paise are left behind.
+    const held = (await ledgerValues(tenantId, [key], transaction)).get(`${siteId}:${itemId}`) ?? 0;
+    totalCost = roundMoney(Math.max(held, 0));
+  } else if (direction === 'IN' && totalCostOverride !== null) {
+    // Stock arriving from a transfer is worth exactly what left the other site.
+    totalCost = roundMoney(totalCostOverride);
+  }
+  const entryUnitCost = roundUnitCost(totalCost / quantity);
 
   const stockValue = await batchStockValue({ tenantId, key, transaction });
-  const nextAverageCost = nextQuantity > 0 ? stockValue / nextQuantity : existingAverageCost;
+  const nextAverageCost = nextQuantity > 0 ? roundUnitCost(stockValue / nextQuantity) : existingAverageCost;
 
   const balanceFields = {
     quantityOnHand: nextQuantity,
@@ -313,4 +396,38 @@ async function postInventoryTransaction({
   return created;
 }
 
-module.exports = { postInventoryTransaction };
+// The cost layers an OUT posting took (oldest first), so the same stock can arrive elsewhere later at exactly that cost:
+// a transfer is taken from its site on dispatch and added to the other site when received.
+async function costPiecesOf({ tenantId, transactionId, transaction }) {
+  const posted = await InventoryTransaction.findOne({ where: { tenantId, id: transactionId }, transaction });
+  if (!posted) throw new Error(`costPiecesOf: inventory transaction ${transactionId} not found`);
+  const movements = await StockBatchMovement.findAll({
+    where: { tenantId, inventoryTransactionId: transactionId, movementType: 'CONSUME' },
+    order: [['id', 'ASC']],
+    transaction,
+  });
+  const batches = movements.length
+    ? await StockBatch.findAll({ where: { tenantId, id: movements.map((m) => m.stockBatchId) }, attributes: ['id', 'receivedAt'], transaction })
+    : [];
+  const receivedAt = new Map(batches.map((b) => [b.id, b.receivedAt]));
+
+  const pieces = movements.map((m) => ({ quantity: Number(m.quantity), unitCost: Number(m.unitCost), receivedAt: receivedAt.get(m.stockBatchId) ?? posted.transactionAt }));
+  // Anything not taken from a batch was valued at the site's average; it is whatever quantity and cost are left over.
+  const quantityLeft = roundQuantity(Number(posted.quantity) - pieces.reduce((sum, p) => sum + p.quantity, 0));
+  if (quantityLeft > QUANTITY_EPSILON) {
+    const costLeft = Number(posted.totalCost) - pieces.reduce((sum, p) => sum + p.quantity * p.unitCost, 0);
+    pieces.push({ quantity: quantityLeft, unitCost: Math.max(costLeft, 0) / quantityLeft, receivedAt: posted.transactionAt });
+  }
+  return pieces;
+}
+
+// The moment a business date (YYYY-MM-DD) is posted at: now when it is today, otherwise midday of that day, so it
+// lands on that day in every report.
+function postingTime(dateOnly) {
+  const [year, month, day] = dateOnly.split('-').map(Number);
+  const now = new Date();
+  if (now.getFullYear() === year && now.getMonth() === month - 1 && now.getDate() === day) return now;
+  return new Date(year, month - 1, day, 12, 0, 0);
+}
+
+module.exports = { postInventoryTransaction, costPiecesOf, postingTime, ledgerValues, SIGNED_VALUE, SIGNED_JOIN };

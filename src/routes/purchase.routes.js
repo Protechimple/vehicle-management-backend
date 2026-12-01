@@ -18,4 +18,7 @@ router.put('/:id', requirePermission('PURCHASE', 'UPDATE'), purchaseController.u
 
 router.post('/:id/receive', requirePermission('PURCHASE', 'RECEIVE'), purchaseController.receive);
 
+// The rest of a partly received purchase will not come: it is closed, with the reason.
+router.post('/:id/close', requirePermission('PURCHASE', 'RECEIVE'), purchaseController.close);
+
 module.exports = router;

@@ -66,9 +66,48 @@ async function createEntry(req, res) {
   res.status(201).json({ data, message: `${data.typeLabel} ${data.entryNumber} saved` });
 }
 
+async function missing(req, res) {
+  res.status(200).json({ ...(await centringService.getMissing(read(req))), message: 'Missing centring material retrieved' });
+}
+
+async function receiveDispatch(req, res) {
+  const data = await centringService.receiveDispatch(write(req));
+  const short = data.shortLines > 0 ? ` — ${data.shortLines} ${data.shortLines === 1 ? 'item' : 'items'} short, recorded as missing` : '';
+  res.status(200).json({ data, message: `${data.entryNumber} received${short}` });
+}
+
+async function cancelDispatch(req, res) {
+  const data = await centringService.cancelDispatch(write(req));
+  res.status(200).json({ data, message: `${data.entryNumber} cancelled. The material is back at ${data.fromSiteName}.` });
+}
+
+async function markFound(req, res) {
+  const data = await centringService.markFound(write(req));
+  res.status(201).json({ data, message: `Found material added to ${data.siteName} (${data.entryNumber})` });
+}
+
 async function deleteEntry(req, res) {
   const data = await centringService.deleteEntry({ ...write(req), confirmation: req.body?.confirmation });
   res.status(200).json({ data, message: 'Entry deleted' });
 }
 
-module.exports = { categories, subCategories, units, suppliers, items, options, sites, stock, transactions, reports, listEntries, getEntry, createEntry, deleteEntry };
+module.exports = {
+  categories,
+  subCategories,
+  units,
+  suppliers,
+  items,
+  options,
+  sites,
+  stock,
+  transactions,
+  missing,
+  reports,
+  listEntries,
+  getEntry,
+  createEntry,
+  receiveDispatch,
+  cancelDispatch,
+  markFound,
+  deleteEntry,
+};

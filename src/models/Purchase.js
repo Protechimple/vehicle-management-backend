@@ -1,7 +1,8 @@
 const { DataTypes, Model } = require('sequelize');
 const { sequelize } = require('../config/database');
 
-const PURCHASE_STATUSES = ['draft', 'received'];
+// partially_received: some of it has come and more is expected; closed: the rest will not come (closeReason says why).
+const PURCHASE_STATUSES = ['draft', 'partially_received', 'received', 'closed'];
 
 class Purchase extends Model {
   toPublicJSON() {
@@ -16,6 +17,8 @@ class Purchase extends Model {
       totalAmount: Number(this.totalAmount),
       currencyCode: this.currencyCode,
       status: this.status,
+      closeReason: this.closeReason,
+      closedAt: this.closedAt,
       remarks: this.remarks,
       createdBy: this.createdBy,
       updatedBy: this.updatedBy,
@@ -80,6 +83,9 @@ Purchase.init(
       allowNull: false,
       defaultValue: 'draft',
     },
+    closeReason: { type: DataTypes.STRING(500), allowNull: true },
+    closedAt: { type: DataTypes.DATE, allowNull: true },
+    closedBy: { type: DataTypes.INTEGER.UNSIGNED, allowNull: true, references: { model: 'users', key: 'id' } },
     remarks: {
       type: DataTypes.TEXT,
       allowNull: true,

@@ -20,4 +20,7 @@ router.post(
   stockTransferController.receive
 );
 
+// A transfer still in transit can be cancelled: its stock goes back to the sending site at the same cost.
+router.post('/:id/cancel', requirePermission('STOCK_TRANSFER', 'CREATE'), stockTransferController.cancel);
+
 module.exports = router;

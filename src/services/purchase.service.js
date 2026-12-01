@@ -1,8 +1,9 @@
 const { Op } = require('sequelize');
 
-const { sequelize, Purchase, PurchaseItem, Item, Supplier, Site, UnitOfMeasure } = require('../models');
+const { sequelize, Purchase, PurchaseItem, Item, Supplier, Site, UnitOfMeasure, InventoryTransaction, User } = require('../models');
 const AppError = require('../utils/AppError');
-const { optionalText, requireNumber, optionalNumber, requireDateOnly } = require('../utils/validation');
+const { requireText, optionalText, requireNumber, optionalNumber, requireDateOnly } = require('../utils/validation');
+const { requireBusinessDate, todayDateOnly } = require('./fuelCommon');
 const { parseListQuery, parseEnumFilter, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
 const { createTenantScopedRepository } = require('./tenantScopedRepository');
@@ -10,7 +11,7 @@ const { nextSequentialCode } = require('./codeGenerator');
 const { recordCreate, recordUpdate } = require('./audit.service');
 const { scopeToSite, assertSiteAllowed, ownSiteFor } = require('./siteAccess');
 const { assertSiteAssignable } = require('./site.service');
-const { postInventoryTransaction } = require('./inventoryTransaction.service');
+const { postInventoryTransaction, postingTime } = require('./inventoryTransaction.service');
 const { assertItemsCanTakeStock } = require('./masterData');
 
 const repo = createTenantScopedRepository(Purchase);
@@ -166,7 +167,44 @@ async function getPurchase({ tenantId, auth, id }) {
   });
   if (!purchase) throw AppError.notFound('Purchase not found');
   assertSiteAllowed(auth, purchase.siteId, 'Purchase not found');
-  return toPublic(purchase);
+  return { ...toPublic(purchase), ...(await receiptsOf(tenantId, purchase)) };
+}
+
+// Every time stock was received on this purchase, and what was ordered, received and not received, all incl. tax.
+async function receiptsOf(tenantId, purchase) {
+  const lines = purchase.items ?? [];
+  const lineById = new Map(lines.map((l) => [l.id, l]));
+  const postings = lines.length
+    ? await InventoryTransaction.findAll({
+        where: { tenantId, transactionType: 'PURCHASE_RECEIPT', referenceType: 'PURCHASE_ITEM', referenceId: lines.map((l) => l.id) },
+        order: [['transactionAt', 'ASC'], ['id', 'ASC']],
+      })
+    : [];
+  const users = postings.length ? await User.findAll({ where: { tenantId, id: [...new Set(postings.map((p) => p.createdBy))] }, attributes: ['id', 'name'] }) : [];
+  const userNames = new Map(users.map((u) => [u.id, u.name]));
+
+  const receipts = postings.map((p) => {
+    const line = lineById.get(Number(p.referenceId));
+    return {
+      id: p.id,
+      receivedAt: p.transactionAt,
+      itemId: p.itemId,
+      itemName: line?.item?.itemName ?? null,
+      uomName: line?.uom?.uomName ?? null,
+      quantity: Number(p.quantity),
+      unitCost: Number(p.unitCost),
+      totalCost: Number(p.totalCost),
+      receivedByName: userNames.get(p.createdBy) ?? null,
+    };
+  });
+  const round = (v) => Math.round(v * 100) / 100;
+  const orderedValue = Number(purchase.totalAmount);
+  const receivedValue = round(receipts.reduce((sum, r) => sum + r.totalCost, 0));
+  // Not received: what is still to come, or for a closed purchase what never came.
+  const pendingValue = round(
+    lines.reduce((sum, l) => sum + Math.max(Number(l.purchasedQuantity) - Number(l.receivedQuantity), 0) * l.unitPriceInclTax, 0)
+  );
+  return { receipts, orderedValue, receivedValue, pendingValue };
 }
 
 async function createPurchase({ tenantId, auth, actingUserId, payload }) {
@@ -271,7 +309,16 @@ async function updatePurchase({ tenantId, auth, actingUserId, id, payload }) {
   return getPurchase({ tenantId, auth, id: updated.id });
 }
 
+// Receiving can happen in parts: each receipt takes what came this time, up to what is still to come on each line, and
+// adds it to stock on the date it came. The purchase is "partially_received" until every line has all of it.
+const RECEIVABLE = ['draft', 'partially_received'];
+
 async function receivePurchase({ tenantId, auth, actingUserId, id, payload }) {
+  const receivedDate =
+    payload?.receivedDate === undefined || payload?.receivedDate === null || payload?.receivedDate === ''
+      ? todayDateOnly()
+      : requireBusinessDate(payload.receivedDate, 'Received date');
+
   const updated = await sequelize.transaction(async (transaction) => {
     // Checked under the row lock, so the same purchase received twice at once can only post once.
     // These reads stay locking: a plain read here would start the snapshot before stock postings take their turn.
@@ -279,9 +326,10 @@ async function receivePurchase({ tenantId, auth, actingUserId, id, payload }) {
     if (!purchase) throw AppError.notFound('Purchase not found');
     assertSiteAllowed(auth, purchase.siteId, 'Purchase not found');
 
-    if (purchase.status !== 'draft') {
-      throw AppError.conflict('This purchase has already been received');
+    if (!RECEIVABLE.includes(purchase.status)) {
+      throw AppError.conflict(purchase.status === 'closed' ? 'This purchase is closed, so nothing more can be received on it' : 'This purchase has already been fully received');
     }
+    if (receivedDate < purchase.purchaseDate) throw AppError.badRequest('The received date cannot be before the purchase date');
 
     const lines = await PurchaseItem.findAll({
       where: { tenantId, purchaseId: purchase.id },
@@ -291,51 +339,60 @@ async function receivePurchase({ tenantId, auth, actingUserId, id, payload }) {
     });
     if (lines.length === 0) throw AppError.badRequest('This purchase has no items to receive');
 
-    const overrides = new Map();
+    const remainingOf = (line) => Math.round((Number(line.purchasedQuantity) - Number(line.receivedQuantity)) * 1000) / 1000;
+
+    // What came this time, line by line. Without a list, everything still to come is received.
+    const now = new Map();
     if (Array.isArray(payload?.items)) {
-      for (const override of payload.items) {
-        const purchaseItemId = requireNumber(override?.purchaseItemId, 'Purchase item', { min: 1 });
-        const receivedQuantity = requireNumber(override?.receivedQuantity, 'Received quantity', { min: 0 });
-        overrides.set(purchaseItemId, receivedQuantity);
+      for (const [index, entry] of payload.items.entries()) {
+        const purchaseItemId = requireNumber(entry?.purchaseItemId, `Item ${index + 1}`, { min: 1 });
+        const quantity = Math.round(requireNumber(entry?.quantity ?? entry?.receivedQuantity, `Item ${index + 1}: quantity received`, { min: 0 }) * 1000) / 1000;
+        const line = lines.find((l) => l.id === purchaseItemId);
+        if (!line) throw AppError.badRequest(`Item ${index + 1} is not on this purchase`);
+        if (now.has(purchaseItemId)) throw AppError.badRequest(`Item ${index + 1} is listed twice`);
+        if (quantity > remainingOf(line)) {
+          throw AppError.badRequest(`Item ${index + 1}: only ${remainingOf(line)} is still to come on this purchase`);
+        }
+        now.set(purchaseItemId, quantity);
       }
+    } else {
+      for (const line of lines) now.set(line.id, remainingOf(line));
     }
+    if (![...now.values()].some((q) => q > 0)) throw AppError.badRequest('Enter the quantity received for at least one item');
 
-    const quantityToReceive = (line) => (overrides.has(line.id) ? overrides.get(line.id) : Number(line.purchasedQuantity));
+    await assertItemsCanTakeStock(tenantId, lines.filter((l) => (now.get(l.id) ?? 0) > 0).map((l) => l.itemId), transaction);
 
-    const receivingItemIds = lines.filter((line) => quantityToReceive(line) > 0).map((line) => line.itemId);
-    await assertItemsCanTakeStock(tenantId, receivingItemIds, transaction);
-
+    const transactionAt = postingTime(receivedDate);
     for (const line of lines) {
-      const receivedQuantity = quantityToReceive(line);
+      const quantity = now.get(line.id) ?? 0;
+      if (quantity <= 0) continue;
 
-      if (receivedQuantity > 0) {
-        await postInventoryTransaction({
-          tenantId,
-          siteId: purchase.siteId,
-          itemId: line.itemId,
-          uomId: line.uomId,
-          transactionType: 'PURCHASE_RECEIPT',
-          direction: 'IN',
-          quantity: receivedQuantity,
-          unitCost: line.unitPriceInclTax,
-          referenceType: 'PURCHASE_ITEM',
-          referenceId: line.id,
-          createdBy: actingUserId,
-          transaction,
-        });
-      }
+      await postInventoryTransaction({
+        tenantId,
+        siteId: purchase.siteId,
+        itemId: line.itemId,
+        uomId: line.uomId,
+        transactionType: 'PURCHASE_RECEIPT',
+        direction: 'IN',
+        quantity,
+        unitCost: line.unitPriceInclTax,
+        referenceType: 'PURCHASE_ITEM',
+        referenceId: line.id,
+        transactionAt,
+        createdBy: actingUserId,
+        transaction,
+      });
 
+      const receivedQuantity = Math.round((Number(line.receivedQuantity) + quantity) * 1000) / 1000;
       await line.update(
-        {
-          receivedQuantity,
-          lineStatus: receivedQuantity >= Number(line.purchasedQuantity) ? 'received' : 'pending',
-        },
+        { receivedQuantity, lineStatus: receivedQuantity >= Number(line.purchasedQuantity) ? 'received' : 'pending' },
         { transaction }
       );
     }
 
+    const allIn = lines.every((l) => Number(l.receivedQuantity) >= Number(l.purchasedQuantity));
     const before = purchase.toJSON();
-    await purchase.update({ status: 'received', updatedBy: actingUserId }, { transaction });
+    await purchase.update({ status: allIn ? 'received' : 'partially_received', updatedBy: actingUserId }, { transaction });
 
     await recordUpdate(
       { tenantId, entityType: 'Purchase', entityId: purchase.id, performedBy: actingUserId, before, after: purchase },
@@ -348,10 +405,38 @@ async function receivePurchase({ tenantId, auth, actingUserId, id, payload }) {
   return getPurchase({ tenantId, auth, id: updated.id });
 }
 
+// The rest of a partly received purchase will not come. Nothing moves in stock: what came stays, and the purchase shows
+// what was not received.
+async function closePurchase({ tenantId, auth, actingUserId, id, payload }) {
+  const reason = requireText(payload?.reason, 'Reason', { max: 500 });
+
+  const updated = await sequelize.transaction(async (transaction) => {
+    const purchase = await repo.findByPk(tenantId, id, { transaction, lock: transaction.LOCK.UPDATE });
+    if (!purchase) throw AppError.notFound('Purchase not found');
+    assertSiteAllowed(auth, purchase.siteId, 'Purchase not found');
+    if (purchase.status !== 'partially_received') {
+      throw AppError.conflict(
+        purchase.status === 'draft' ? 'Nothing has been received on this purchase yet, so it cannot be closed' : `This purchase is already ${purchase.status === 'closed' ? 'closed' : 'fully received'}`
+      );
+    }
+
+    const before = purchase.toJSON();
+    await purchase.update({ status: 'closed', closeReason: reason, closedAt: new Date(), closedBy: actingUserId, updatedBy: actingUserId }, { transaction });
+    await recordUpdate(
+      { tenantId, entityType: 'Purchase', entityId: purchase.id, performedBy: actingUserId, before, after: purchase },
+      { transaction }
+    );
+    return purchase;
+  });
+
+  return getPurchase({ tenantId, auth, id: updated.id });
+}
+
 module.exports = {
   listPurchases,
   getPurchase,
   createPurchase,
   updatePurchase,
   receivePurchase,
+  closePurchase,
 };

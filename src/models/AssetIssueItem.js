@@ -56,7 +56,7 @@ AssetIssueItem.init(
       defaultValue: 0,
     },
     unitCost: {
-      type: DataTypes.DECIMAL(14, 2),
+      type: DataTypes.DECIMAL(14, 4),
       allowNull: false,
       defaultValue: 0,
     },

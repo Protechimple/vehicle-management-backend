@@ -6,7 +6,7 @@ const { validateIdParam } = require('../middleware/idParam');
 const READ = requirePermission('CENTRING', 'READ');
 const MANAGE = requirePermission('CENTRING', 'MANAGE_CATALOG');
 // Anyone who records an entry needs the catalog to pick from.
-const ENTRY_ACTIONS = ['PURCHASE', 'ISSUE', 'TRANSFER', 'ADJUST'].map((action) => ['CENTRING', action]);
+const ENTRY_ACTIONS = ['PURCHASE', 'DISPATCH', 'SCRAP', 'ADJUST'].map((action) => ['CENTRING', action]);
 
 function catalogRouter(handlers, notFound) {
   const router = express.Router();
@@ -25,6 +25,11 @@ entries.get('/', READ, centring.listEntries);
 entries.get('/:id', READ, centring.getEntry);
 // Each type needs its own action; the service checks which.
 entries.post('/', requireAnyPermission(ENTRY_ACTIONS), centring.createEntry);
+// A dispatch is received (and its missing material marked found) at the receiving site, cancelled at the sending one;
+// the service checks the site.
+entries.post('/:id/receive', requirePermission('CENTRING', 'RECEIVE'), centring.receiveDispatch);
+entries.post('/:id/found', requirePermission('CENTRING', 'RECEIVE'), centring.markFound);
+entries.post('/:id/cancel', requirePermission('CENTRING', 'DISPATCH'), centring.cancelDispatch);
 entries.delete('/:id', requirePermission('CENTRING', 'DELETE'), centring.deleteEntry);
 
 const router = express.Router();
@@ -33,6 +38,7 @@ router.get('/options', READ, centring.options);
 router.get('/sites', READ, centring.sites);
 router.get('/stock', READ, centring.stock);
 router.get('/transactions', READ, centring.transactions);
+router.get('/missing', READ, centring.missing);
 router.get('/reports', requirePermission('CENTRING', 'VIEW_COST'), centring.reports);
 router.use('/categories', catalogRouter(centring.categories, 'Category not found'));
 router.use('/sub-categories', catalogRouter(centring.subCategories, 'Sub category not found'));

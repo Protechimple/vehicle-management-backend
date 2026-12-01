@@ -2,6 +2,7 @@ const { QueryTypes } = require('sequelize');
 
 const { sequelize, Maintenance } = require('../models');
 const { assetTyreCost } = require('./tyre.service');
+const { assetBatteryCost } = require('./battery.service');
 const { roundMoney } = require('./fuelCommon');
 
 const num = (value) => (value == null ? 0 : Number(value));
@@ -25,21 +26,23 @@ async function inventoryCost({ tenantId, assetType, assetId }) {
 }
 
 async function assetCostSummary({ tenantId, assetType, assetId }) {
-  const [maintenance, inventory, tyres] = await Promise.all([
+  const [maintenance, inventory, tyres, batteries] = await Promise.all([
     Maintenance.sum('totalCost', { where: { tenantId, assetType, assetId, status: 'active' } }),
     inventoryCost({ tenantId, assetType, assetId }),
     assetTyreCost({ tenantId, assetType, assetId }),
+    assetBatteryCost({ tenantId, assetType, assetId }),
   ]);
   const breakdown = {
     maintenance: roundMoney(num(maintenance)),
     inventory: roundMoney(num(inventory)),
     tyres: roundMoney(num(tyres)),
+    batteries: roundMoney(num(batteries)),
   };
   return {
     assetType,
     assetId,
     ...breakdown,
-    total: roundMoney(breakdown.maintenance + breakdown.inventory + breakdown.tyres),
+    total: roundMoney(breakdown.maintenance + breakdown.inventory + breakdown.tyres + breakdown.batteries),
   };
 }
 

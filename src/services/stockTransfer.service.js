@@ -2,7 +2,7 @@ const { Op } = require('sequelize');
 
 const { sequelize, StockTransfer, StockTransferItem, StockBalance, Item, Site } = require('../models');
 const AppError = require('../utils/AppError');
-const { optionalText, requireNumber, optionalNumber, requireDateOnly } = require('../utils/validation');
+const { optionalText, requireNumber, optionalNumber } = require('../utils/validation');
 const { parseListQuery, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
 const { createTenantScopedRepository } = require('./tenantScopedRepository');
@@ -10,9 +10,14 @@ const { nextSequentialCode } = require('./codeGenerator');
 const { recordCreate, recordUpdate } = require('./audit.service');
 const { assertSiteAllowed, assertEitherSiteAllowed, allowedSiteIds, siteCondition, ownSiteFor } = require('./siteAccess');
 const { assertSiteAssignable } = require('./site.service');
-const { postInventoryTransaction } = require('./inventoryTransaction.service');
-const { previewOldestFirstCost } = require('./stockBatch.service');
+const { postInventoryTransaction, costPiecesOf, postingTime } = require('./inventoryTransaction.service');
 const { assertItemsCanTakeStock } = require('./masterData');
+const { requireBusinessDate, todayDateOnly } = require('./fuelCommon');
+
+// A stock transfer moves stock between two sites in two steps:
+//   dispatch — the stock leaves the sending site on the transfer date, at its oldest-first (FIFO) cost, and is in transit
+//   receive  — the same stock, at exactly that cost, reaches the receiving site on the date it is received
+// While in transit it can be cancelled, which puts it back at the sending site in the batches it came from.
 
 const repo = createTenantScopedRepository(StockTransfer);
 
@@ -21,6 +26,9 @@ const DEFAULT_SORT = 'createdAt:desc';
 
 const TRANSFER_NUMBER_PREFIX = 'TRF-';
 const TRANSFER_NUMBER_GENERATION_ATTEMPTS = 5;
+
+const roundQuantity = (value) => Math.round(value * 1000) / 1000;
+const roundMoney = (value) => Math.round(value * 100) / 100;
 
 function toPublic(transfer) {
   const json = transfer.toPublicJSON();
@@ -32,6 +40,7 @@ function toPublic(transfer) {
       if (line.item) itemJson.itemName = line.item.itemName;
       return itemJson;
     });
+    json.totalCost = roundMoney(transfer.items.reduce((sum, line) => sum + Number(line.totalCost), 0));
   }
   return json;
 }
@@ -50,7 +59,7 @@ function isTransferNumberCollision(error) {
 function readTransferInput(payload) {
   return {
     toSiteId: requireNumber(payload.toSiteId, 'Destination site', { min: 1 }),
-    transferDate: requireDateOnly(payload.transferDate, 'Transfer date'),
+    transferDate: requireBusinessDate(payload.transferDate, 'Transfer date'),
     remarks: optionalText(payload.remarks, 'Remarks', { max: 2000 }),
   };
 }
@@ -59,7 +68,7 @@ function readTransferItemInput(raw, index) {
   const label = `Item ${index + 1}`;
   return {
     itemId: requireNumber(raw?.itemId, `${label}: item`, { min: 1 }),
-    quantity: requireNumber(raw?.quantity, `${label}: quantity`, { min: 0.001 }),
+    quantity: roundQuantity(requireNumber(raw?.quantity, `${label}: quantity`, { min: 0.001 })),
   };
 }
 
@@ -77,6 +86,12 @@ async function assertItemUsable(tenantId, itemId) {
   return item;
 }
 
+const WITH_SITES = [
+  { model: Site, as: 'fromSite', attributes: ['name'] },
+  { model: Site, as: 'toSite', attributes: ['name'] },
+];
+const WITH_ITEMS = { model: StockTransferItem, as: 'items', include: [{ model: Item, as: 'item', attributes: ['itemName'] }] };
+
 async function listStockTransfers({ tenantId, auth, query }) {
   const { page, limit, offset, order } = parseListQuery(query, {
     sortableFields: SORTABLE_FIELDS,
@@ -89,7 +104,7 @@ async function listStockTransfers({ tenantId, auth, query }) {
     where[Op.or] = [{ fromSiteId: siteCondition(ownSiteIds) }, { toSiteId: siteCondition(ownSiteIds) }];
   }
 
-  const status = query.status === 'in_transit' || query.status === 'completed' ? query.status : undefined;
+  const status = StockTransfer.STATUSES.includes(query.status) ? query.status : undefined;
   if (status) where.status = status;
 
   const search = typeof query.search === 'string' ? query.search.trim() : '';
@@ -100,32 +115,21 @@ async function listStockTransfers({ tenantId, auth, query }) {
     order,
     limit,
     offset,
-    include: [
-      { model: Site, as: 'fromSite', attributes: ['name'] },
-      { model: Site, as: 'toSite', attributes: ['name'] },
-    ],
+    distinct: true,
+    include: [...WITH_SITES, WITH_ITEMS],
   });
 
   return buildListResponse(rows.map(toPublic), { page, limit, total: count });
 }
 
 async function getStockTransfer({ tenantId, auth, id }) {
-  const transfer = await repo.findByPk(tenantId, id, {
-    include: [
-      { model: Site, as: 'fromSite', attributes: ['name'] },
-      { model: Site, as: 'toSite', attributes: ['name'] },
-      {
-        model: StockTransferItem,
-        as: 'items',
-        include: [{ model: Item, as: 'item', attributes: ['itemName'] }],
-      },
-    ],
-  });
+  const transfer = await repo.findByPk(tenantId, id, { include: [...WITH_SITES, WITH_ITEMS] });
   if (!transfer) throw AppError.notFound('Stock transfer not found');
   assertEitherSiteAllowed(auth, transfer.fromSiteId, transfer.toSiteId, 'Stock transfer not found');
   return toPublic(transfer);
 }
 
+// Dispatch: the stock leaves the sending site now, dated the transfer date, so it can't be issued again from there.
 async function createStockTransfer({ tenantId, auth, actingUserId, payload }) {
   const ownSiteId = ownSiteFor(auth, payload.fromSiteId);
   const fromSiteId = ownSiteId !== null ? ownSiteId : optionalNumber(payload.fromSiteId, 'Source site', { min: 1 });
@@ -139,38 +143,12 @@ async function createStockTransfer({ tenantId, auth, actingUserId, payload }) {
   await assertSiteAssignable(tenantId, input.toSiteId);
 
   const itemsInput = readTransferItemsInput(payload.items);
-
-  const lines = [];
-  const requestedByItem = new Map();
-  for (const [index, line] of itemsInput.entries()) {
-    const item = await assertItemUsable(tenantId, line.itemId);
-
-    // A receive can still find too little if stock is used after dispatch; this stops what is already short.
-    const requested = Math.round(((requestedByItem.get(line.itemId) ?? 0) + line.quantity) * 1000) / 1000;
-    requestedByItem.set(line.itemId, requested);
-    const balance = await StockBalance.findOne({ where: { tenantId, siteId: fromSiteId, itemId: line.itemId } });
-    const available = balance ? Number(balance.availableQuantity) : 0;
-    if (requested > available) {
-      throw AppError.badRequest(`Item ${index + 1}: only ${available} of this item is available at the source site`);
-    }
-
-    const estimate = await previewOldestFirstCost({
-      tenantId,
-      siteId: fromSiteId,
-      itemId: line.itemId,
-      quantity: line.quantity,
-    });
-
-    lines.push({
-      itemId: line.itemId,
-      uomId: item.baseUomId,
-      quantity: line.quantity,
-      unitCost: estimate.unitCost,
-      totalCost: estimate.totalCost,
-    });
-  }
+  const items = [];
+  for (const line of itemsInput) items.push(await assertItemUsable(tenantId, line.itemId));
 
   const transfer = await sequelize.transaction(async (transaction) => {
+    await assertItemsCanTakeStock(tenantId, itemsInput.map((line) => line.itemId), transaction);
+
     let created;
     for (let attempt = 1; attempt <= TRANSFER_NUMBER_GENERATION_ATTEMPTS; attempt += 1) {
       const transferNumber = await generateTransferNumber(tenantId, { transaction });
@@ -195,8 +173,41 @@ async function createStockTransfer({ tenantId, auth, actingUserId, payload }) {
       }
     }
 
-    for (const line of lines) {
-      await StockTransferItem.create({ tenantId, stockTransferId: created.id, ...line }, { transaction });
+    const transactionAt = postingTime(input.transferDate);
+    const requestedByItem = new Map();
+    for (const [index, line] of itemsInput.entries()) {
+      const item = items[index];
+      const requested = roundQuantity((requestedByItem.get(line.itemId) ?? 0) + line.quantity);
+      requestedByItem.set(line.itemId, requested);
+      const balance = await StockBalance.findOne({ where: { tenantId, siteId: fromSiteId, itemId: line.itemId }, transaction });
+      const onHand = balance ? Number(balance.quantityOnHand) : 0;
+      if (requested > onHand) {
+        throw AppError.badRequest(`Item ${index + 1} (${item.itemName}): only ${onHand} is at the source site`);
+      }
+
+      const transferLine = await StockTransferItem.create(
+        { tenantId, stockTransferId: created.id, itemId: line.itemId, uomId: item.baseUomId, quantity: line.quantity, unitCost: 0, totalCost: 0 },
+        { transaction }
+      );
+      const postedOut = await postInventoryTransaction({
+        tenantId,
+        siteId: fromSiteId,
+        itemId: line.itemId,
+        uomId: item.baseUomId,
+        transactionType: 'TRANSFER_OUT',
+        direction: 'OUT',
+        quantity: line.quantity,
+        referenceType: 'STOCK_TRANSFER_ITEM',
+        referenceId: transferLine.id,
+        transactionAt,
+        remarks: `Dispatched on ${created.transferNumber}`,
+        createdBy: actingUserId,
+        transaction,
+      });
+      await transferLine.update(
+        { transferOutTransactionId: postedOut.id, unitCost: Number(postedOut.unitCost), totalCost: Number(postedOut.totalCost) },
+        { transaction }
+      );
     }
 
     await recordCreate(
@@ -210,17 +221,31 @@ async function createStockTransfer({ tenantId, auth, actingUserId, payload }) {
   return getStockTransfer({ tenantId, auth, id: transfer.id });
 }
 
-async function receiveStockTransfer({ tenantId, auth, actingUserId, id }) {
-  const updated = await sequelize.transaction(async (transaction) => {
-    // Checked under the row lock, so the same transfer received twice at once can only move once.
-    // These reads stay locking: a plain read here would start the snapshot before stock postings take their turn.
-    const transfer = await repo.findByPk(tenantId, id, { transaction, lock: transaction.LOCK.UPDATE });
-    if (!transfer) throw AppError.notFound('Stock transfer not found');
-    assertSiteAllowed(auth, transfer.toSiteId, 'Stock transfer not found');
+async function lockInTransit(tenantId, id, transaction) {
+  // Checked under the row lock, so the same transfer received or cancelled twice at once can only move once.
+  const transfer = await repo.findByPk(tenantId, id, { transaction, lock: transaction.LOCK.UPDATE });
+  if (!transfer) throw AppError.notFound('Stock transfer not found');
+  return transfer;
+}
 
-    if (transfer.status !== 'in_transit') {
-      throw AppError.conflict('This transfer has already been received');
-    }
+function assertInTransit(transfer) {
+  if (transfer.status === 'completed') throw AppError.conflict('This transfer has already been received');
+  if (transfer.status === 'cancelled') throw AppError.conflict('This transfer was cancelled');
+}
+
+// Receive: the stock that left the sending site arrives at the receiving site, at exactly the cost it left at, on the
+// date it was received.
+async function receiveStockTransfer({ tenantId, auth, actingUserId, id, payload = {} }) {
+  const receivedDate =
+    payload.receivedDate === undefined || payload.receivedDate === null || payload.receivedDate === ''
+      ? todayDateOnly()
+      : requireBusinessDate(payload.receivedDate, 'Received date');
+
+  const updated = await sequelize.transaction(async (transaction) => {
+    const transfer = await lockInTransit(tenantId, id, transaction);
+    assertSiteAllowed(auth, transfer.toSiteId, 'Stock transfer not found');
+    assertInTransit(transfer);
+    if (receivedDate < transfer.transferDate) throw AppError.badRequest('The received date cannot be before the transfer date');
 
     const lines = await StockTransferItem.findAll({
       where: { tenantId, stockTransferId: transfer.id },
@@ -230,22 +255,9 @@ async function receiveStockTransfer({ tenantId, auth, actingUserId, id }) {
     });
     await assertItemsCanTakeStock(tenantId, lines.map((line) => line.itemId), transaction);
 
+    const transactionAt = postingTime(receivedDate);
     for (const line of lines) {
-      const postedOut = await postInventoryTransaction({
-        tenantId,
-        siteId: transfer.fromSiteId,
-        itemId: line.itemId,
-        uomId: line.uomId,
-        transactionType: 'TRANSFER_OUT',
-        direction: 'OUT',
-        quantity: Number(line.quantity),
-        unitCost: Number(line.unitCost),
-        referenceType: 'STOCK_TRANSFER_ITEM',
-        referenceId: line.id,
-        createdBy: actingUserId,
-        transaction,
-      });
-
+      const pieces = await costPiecesOf({ tenantId, transactionId: line.transferOutTransactionId, transaction });
       const postedIn = await postInventoryTransaction({
         tenantId,
         siteId: transfer.toSiteId,
@@ -254,36 +266,71 @@ async function receiveStockTransfer({ tenantId, auth, actingUserId, id }) {
         transactionType: 'TRANSFER_IN',
         direction: 'IN',
         quantity: Number(line.quantity),
-        unitCost: Number(postedOut.unitCost),
-        incomingBatches: postedOut.costPieces,
+        unitCost: Number(line.unitCost),
+        incomingBatches: pieces,
+        totalCostOverride: Number(line.totalCost),
         referenceType: 'STOCK_TRANSFER_ITEM',
         referenceId: line.id,
+        transactionAt,
+        remarks: `Received on ${transfer.transferNumber}`,
         createdBy: actingUserId,
         transaction,
       });
-
-      await line.update(
-        {
-          transferOutTransactionId: postedOut.id,
-          transferInTransactionId: postedIn.id,
-          unitCost: Number(postedOut.unitCost),
-          totalCost: Number(postedOut.totalCost),
-        },
-        { transaction }
-      );
+      await line.update({ transferInTransactionId: postedIn.id }, { transaction });
     }
 
     const before = transfer.toJSON();
-    await transfer.update(
-      { status: 'completed', receivedBy: actingUserId, receivedAt: new Date() },
-      { transaction }
-    );
-
+    await transfer.update({ status: 'completed', receivedBy: actingUserId, receivedAt: new Date(), receivedDate }, { transaction });
     await recordUpdate(
       { tenantId, entityType: 'StockTransfer', entityId: transfer.id, performedBy: actingUserId, before, after: transfer },
       { transaction }
     );
+    return transfer;
+  });
 
+  return getStockTransfer({ tenantId, auth, id: updated.id });
+}
+
+// Cancel: the stock in transit goes back to the sending site, into the batches it left, at the same cost.
+async function cancelStockTransfer({ tenantId, auth, actingUserId, id }) {
+  const updated = await sequelize.transaction(async (transaction) => {
+    const transfer = await lockInTransit(tenantId, id, transaction);
+    assertSiteAllowed(auth, transfer.fromSiteId, 'Stock transfer not found');
+    assertInTransit(transfer);
+
+    const lines = await StockTransferItem.findAll({
+      where: { tenantId, stockTransferId: transfer.id },
+      order: [['id', 'ASC']],
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+    for (const line of lines) {
+      await postInventoryTransaction({
+        tenantId,
+        siteId: transfer.fromSiteId,
+        itemId: line.itemId,
+        uomId: line.uomId,
+        transactionType: 'TRANSFER_IN',
+        direction: 'IN',
+        quantity: Number(line.quantity),
+        unitCost: Number(line.unitCost),
+        reversesTransactionId: line.transferOutTransactionId,
+        totalCostOverride: Number(line.totalCost),
+        referenceType: 'STOCK_TRANSFER_ITEM',
+        referenceId: line.id,
+        remarks: `Returned: ${transfer.transferNumber} cancelled`,
+        createdBy: actingUserId,
+        transaction,
+      });
+    }
+
+    const before = transfer.toJSON();
+    await transfer.update({ status: 'cancelled', cancelledAt: new Date(), cancelledBy: actingUserId }, { transaction });
+    await recordUpdate(
+      { tenantId, entityType: 'StockTransfer', entityId: transfer.id, performedBy: actingUserId, before, after: transfer },
+      { transaction }
+    );
     return transfer;
   });
 
@@ -295,4 +342,5 @@ module.exports = {
   getStockTransfer,
   createStockTransfer,
   receiveStockTransfer,
+  cancelStockTransfer,
 };
