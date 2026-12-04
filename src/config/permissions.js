@@ -57,6 +57,9 @@ const PERMISSIONS = Object.freeze({
     RECEIVE: EVERYONE,
     SCRAP: EVERYONE,
     ADJUST: EVERYONE,
+    // Issuing material from a site's store to its workers, and taking back what they return.
+    ISSUE: EVERYONE,
+    RETURN: EVERYONE,
     DELETE: ADMIN_ONLY,
     VIEW_COST: [ROLES.ADMIN, ROLES.SITE_MANAGER],
   }),
@@ -148,6 +151,7 @@ const ACTION_LABELS = Object.freeze({
   EXPORT: 'Export',
   TRANSFER: 'Transfer',
   DISPATCH: 'Dispatch',
+  RETURN: 'Return',
   MANAGE_CATALOG: 'Manage catalog',
   PURCHASE: 'Purchase',
   ISSUE: 'Issue',

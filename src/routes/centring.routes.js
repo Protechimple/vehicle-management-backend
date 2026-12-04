@@ -6,7 +6,7 @@ const { validateIdParam } = require('../middleware/idParam');
 const READ = requirePermission('CENTRING', 'READ');
 const MANAGE = requirePermission('CENTRING', 'MANAGE_CATALOG');
 // Anyone who records an entry needs the catalog to pick from.
-const ENTRY_ACTIONS = ['PURCHASE', 'DISPATCH', 'SCRAP', 'ADJUST'].map((action) => ['CENTRING', action]);
+const ENTRY_ACTIONS = ['PURCHASE', 'DISPATCH', 'SCRAP', 'ADJUST', 'ISSUE'].map((action) => ['CENTRING', action]);
 
 function catalogRouter(handlers, notFound) {
   const router = express.Router();
@@ -30,6 +30,8 @@ entries.post('/', requireAnyPermission(ENTRY_ACTIONS), centring.createEntry);
 entries.post('/:id/receive', requirePermission('CENTRING', 'RECEIVE'), centring.receiveDispatch);
 entries.post('/:id/found', requirePermission('CENTRING', 'RECEIVE'), centring.markFound);
 entries.post('/:id/cancel', requirePermission('CENTRING', 'DISPATCH'), centring.cancelDispatch);
+// What comes back from the workers against an issue, at the issue's site.
+entries.post('/:id/return', requirePermission('CENTRING', 'RETURN'), centring.returnIssue);
 entries.delete('/:id', requirePermission('CENTRING', 'DELETE'), centring.deleteEntry);
 
 const router = express.Router();

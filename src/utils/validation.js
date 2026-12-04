@@ -85,6 +85,36 @@ function optionalPhone(value, label = 'Phone') {
   return phone;
 }
 
+// Name and location rules for sites and fuel stations. Keep in step with the frontend's src/utils/placeValidation.js.
+// `current` is the value already saved: a record saved before these rules can be edited without being forced to change it.
+const LETTERS_ONLY_NAME = /^\p{L}[\p{L}\p{M}]*( [\p{L}\p{M}]+)*$/u;
+const LOCATION_CHARACTERS = /^[\p{L}\p{M}0-9 .,&'()/#–-]+$/u;
+
+function requireLettersOnlyName(value, label, { max = 255, current } = {}) {
+  const name = requireText(value, label, { max }).replace(/\s+/g, ' ');
+  if (current !== undefined && name === current) return name;
+  if (/\d/.test(name)) throw AppError.badRequest(`${label} cannot contain numbers. Use letters only`);
+  if (!LETTERS_ONLY_NAME.test(name)) {
+    throw AppError.badRequest(`${label} can only contain letters and spaces, with no symbols`);
+  }
+  return name;
+}
+
+function optionalLocation(value, label = 'Location', { max = 255, current } = {}) {
+  const location = optionalText(value, label, { max });
+  if (location === null) return null;
+  if (current !== undefined && location === current) return location;
+  if (location.length < 3) throw AppError.badRequest(`${label} must be at least 3 characters`);
+  if (!/^[\p{L}0-9]/u.test(location)) throw AppError.badRequest(`${label} must start with a letter or number`);
+  if (!/\p{L}/u.test(location)) {
+    throw AppError.badRequest(`${label} must include a place name, not only numbers or symbols`);
+  }
+  if (!LOCATION_CHARACTERS.test(location)) {
+    throw AppError.badRequest(`${label} can only use letters, numbers, spaces and . , & ' ( ) / # -`);
+  }
+  return location;
+}
+
 // new Date('2026-02-30') quietly rolls over to 2 March, so the date must also survive the round trip.
 function isValidDateOnly(value) {
   if (typeof value !== 'string' || !DATE_ONLY_PATTERN.test(value)) return false;
@@ -126,6 +156,8 @@ module.exports = {
   optionalNumber,
   optionalEmail,
   optionalPhone,
+  requireLettersOnlyName,
+  optionalLocation,
   isValidDateOnly,
   isValidDateTime,
   requireDateOnly,

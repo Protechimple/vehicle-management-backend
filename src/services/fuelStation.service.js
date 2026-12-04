@@ -2,7 +2,7 @@ const { Op } = require('sequelize');
 
 const { sequelize, FuelStation } = require('../models');
 const AppError = require('../utils/AppError');
-const { requireText, optionalText } = require('../utils/validation');
+const { optionalText, requireLettersOnlyName, optionalLocation } = require('../utils/validation');
 const { parseListQuery, parseEnumFilter, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
 const { createTenantScopedRepository } = require('./tenantScopedRepository');
@@ -22,17 +22,45 @@ function toPublic(station) {
   return station.toPublicJSON();
 }
 
-function readStationInput(payload, { partial = false } = {}) {
+// Keep the phone rule in step with the station form in the frontend's FuelStationsPage.jsx.
+const PHONE_CHARACTERS = /^\+?[0-9\s\-()]+$/;
+
+// Indian numbers only: 10 national digits (mobile starts 6–9, landline = STD code + number),
+// written bare, with a leading 0, or with +91 / 91.
+function readPhone(value) {
+  const phone = optionalText(value, 'Phone', { max: 20 });
+  if (phone === null) return null;
+  if (!PHONE_CHARACTERS.test(phone)) throw AppError.badRequest('Phone can only contain digits, spaces and + - ( )');
+  const digits = phone.replace(/\D/g, '');
+  let national = null;
+  if (phone.startsWith('+')) {
+    if (digits.length === 12 && digits.startsWith('91')) national = digits.slice(2);
+  } else if (digits.length === 12 && digits.startsWith('91')) national = digits.slice(2);
+  else if (digits.length === 11 && digits.startsWith('0')) national = digits.slice(1);
+  else if (digits.length === 10) national = digits;
+  if (!national || !/^[1-9]\d{9}$/.test(national) || /^(\d)\1+$/.test(national)) {
+    throw AppError.badRequest(
+      'Enter a valid Indian phone number: a 10-digit mobile (e.g. +91 98765 43210) or a landline with STD code (e.g. 020 2712 3456)'
+    );
+  }
+  return phone;
+}
+
+// `current` is the saved station on an edit, so values saved before these rules can stay as they are.
+function readStationInput(payload, { partial = false, current } = {}) {
   const input = {};
 
   if (!partial || payload.stationName !== undefined) {
-    input.stationName = requireText(payload.stationName, 'Station name', { max: 255 });
+    input.stationName = requireLettersOnlyName(payload.stationName, 'Station name', {
+      max: 255,
+      current: current?.stationName,
+    });
   }
   if (!partial || payload.location !== undefined) {
-    input.location = optionalText(payload.location, 'Location', { max: 255 });
+    input.location = optionalLocation(payload.location, 'Location', { current: current?.location ?? undefined });
   }
   if (!partial || payload.phone !== undefined) {
-    input.phone = optionalText(payload.phone, 'Phone', { max: 30 });
+    input.phone = readPhone(payload.phone);
   }
 
   return input;
@@ -107,7 +135,7 @@ async function updateFuelStation({ tenantId, actingUserId, id, payload }) {
   const station = await repo.findByPk(tenantId, id);
   if (!station) throw AppError.notFound('Fuel station not found');
 
-  const input = readStationInput(payload, { partial: true });
+  const input = readStationInput(payload, { partial: true, current: station });
   const before = station.toJSON();
 
   await sequelize.transaction(async (transaction) => {

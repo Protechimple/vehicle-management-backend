@@ -45,6 +45,7 @@ const LEGS_SQL = `
          CASE WHEN e.entry_type = 'dispatch' THEN e.received_at ELSE e.created_at END AS moved_at
     FROM centring_entries e JOIN centring_entry_lines l ON l.entry_id = e.id
    WHERE e.tenant_id = :tenantId AND e.status = 'active' AND (e.entry_type <> 'dispatch' OR e.dispatch_status = 'received')
+     AND e.entry_type NOT IN ('issue', 'return')
   UNION ALL
   SELECT e.id, 1, e.from_site_id, e.to_site_id, l.id, l.item_id, -l.quantity, -l.amount, e.entry_date, e.created_at
     FROM centring_entries e JOIN centring_entry_lines l ON l.entry_id = e.id
@@ -85,6 +86,55 @@ async function holdingsAt(tenantId, siteId, itemIds, transaction) {
 async function stockAt(tenantId, siteId, itemIds, transaction) {
   const held = await holdingsAt(tenantId, siteId, itemIds, transaction);
   return new Map([...held].map(([itemId, h]) => [itemId, h.quantity]));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Issue and return. Material a site holds is either in its store or with its workers. An issue moves it from the store
+// to the workers, a return brings it back; neither changes what the site holds (they are not legs above). So:
+//   with workers = issued − returned          (per site and item)
+//   in store     = held − with workers        (what can be dispatched, scrapped, lost or issued again)
+// A return's quantity is everything that came off the workers' hands; what of it was damaged or lost is then taken out
+// of the store by the scrap and loss entries the return makes, like any other scrap or loss.
+
+// Each issue or return line as a change to the store: −quantity for an issue, +quantity for a return. Same columns as
+// LEGS_SQL (no value: the site's value does not change). Uses :tenantId.
+const WORK_SQL = `
+  SELECT e.id AS entry_id, 0 AS leg, e.to_site_id AS site_id, NULL AS other_site_id, l.id AS line_id, l.item_id,
+         CASE WHEN e.entry_type = 'issue' THEN -l.quantity ELSE l.quantity END AS quantity, NULL AS value,
+         e.entry_date AS move_date, e.created_at AS moved_at
+    FROM centring_entries e JOIN centring_entry_lines l ON l.entry_id = e.id
+   WHERE e.tenant_id = :tenantId AND e.status = 'active' AND e.entry_type IN ('issue', 'return')`;
+
+// One row per site and item with material with the workers: { siteId, itemId, quantity }.
+async function workRows(tenantId, { siteIds = null, itemIds = null } = {}, transaction) {
+  if (itemIds && itemIds.length === 0) return [];
+  if (siteIds && siteIds.length === 0) return [];
+  const rows = await sequelize.query(
+    `SELECT x.site_id AS siteId, x.item_id AS itemId, -SUM(x.quantity) AS quantity
+       FROM (${WORK_SQL}) x
+      WHERE 1 = 1${siteIds ? ' AND x.site_id IN (:siteIds)' : ''}${itemIds ? ' AND x.item_id IN (:itemIds)' : ''}
+      GROUP BY x.site_id, x.item_id`,
+    { replacements: { tenantId, siteIds, itemIds }, type: QueryTypes.SELECT, transaction }
+  );
+  return rows.map((r) => ({ siteId: Number(r.siteId), itemId: Number(r.itemId), quantity: roundQuantity(Number(r.quantity)) })).filter((r) => r.quantity !== 0);
+}
+
+// What one site holds of these items, with how much of it is in the store: itemId -> { quantity, value, store }.
+async function holdingsWithStoreAt(tenantId, siteId, itemIds, transaction) {
+  const [held, work] = await Promise.all([holdingsAt(tenantId, siteId, itemIds, transaction), workRows(tenantId, { siteIds: [siteId], itemIds }, transaction)]);
+  const working = new Map(work.map((r) => [r.itemId, r.quantity]));
+  const result = new Map();
+  for (const itemId of new Set([...held.keys(), ...working.keys()])) {
+    const h = held.get(itemId) ?? { quantity: 0, value: 0 };
+    result.set(itemId, { ...h, store: roundQuantity(h.quantity - (working.get(itemId) ?? 0)) });
+  }
+  return result;
+}
+
+// How much of these items is in one site's store: itemId -> quantity.
+async function storeAt(tenantId, siteId, itemIds, transaction) {
+  const held = await holdingsWithStoreAt(tenantId, siteId, itemIds, transaction);
+  return new Map([...held].map(([itemId, h]) => [itemId, h.store]));
 }
 
 // What is on its way to each site (dispatched, not yet received): one row per receiving site and item.
@@ -141,6 +191,10 @@ function valueOut(quantity, holding) {
 
 module.exports = {
   LEGS_SQL,
+  WORK_SQL,
+  workRows,
+  holdingsWithStoreAt,
+  storeAt,
   canSeeSite,
   readSite,
   siteFilter,
