@@ -20,6 +20,11 @@ CentringEntryLine.init(
     shortageNote: { type: DataTypes.STRING(255), allowNull: true },
     // Scrap: what this item is worth as scrap.
     scrapValue: { type: DataTypes.DECIMAL(14, 2), allowNull: true },
+    // Returns: of the quantity that came back from the workers, how much was damaged (scrapped) and how much was lost.
+    damagedQuantity: { type: DataTypes.DECIMAL(14, 3), allowNull: true },
+    lostQuantity: { type: DataTypes.DECIMAL(14, 3), allowNull: true },
+    // ... and how much was used up at work.
+    usedQuantity: { type: DataTypes.DECIMAL(14, 3), allowNull: true },
   },
   { sequelize, modelName: 'CentringEntryLine', tableName: 'centring_entry_lines', timestamps: false }
 );

@@ -81,6 +81,15 @@ async function cancelDispatch(req, res) {
   res.status(200).json({ data, message: `${data.entryNumber} cancelled. The material is back at ${data.fromSiteName}.` });
 }
 
+async function returnIssue(req, res) {
+  const data = await centringService.returnIssue(write(req));
+  // Say only what happened: what came back to the store, and the entries made for used, damaged and lost material.
+  const back = data.lines.some((l) => l.returnedQuantity > 0) ? [`back in the store at ${data.siteName}`] : [];
+  const kinds = { consume: 'used at work', scrap: 'damaged (scrap)', adjustment: 'lost' };
+  const made = (data.linkedEntries ?? []).map((e) => `${kinds[e.entryType] ?? e.typeLabel} as ${e.entryNumber}`);
+  res.status(201).json({ data, message: `${data.entryNumber} saved — ${[...back, ...made].join('; ')}` });
+}
+
 async function markFound(req, res) {
   const data = await centringService.markFound(write(req));
   res.status(201).json({ data, message: `Found material added to ${data.siteName} (${data.entryNumber})` });
@@ -109,5 +118,6 @@ module.exports = {
   receiveDispatch,
   cancelDispatch,
   markFound,
+  returnIssue,
   deleteEntry,
 };

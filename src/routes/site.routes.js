@@ -16,7 +16,9 @@ router.get('/:id', requirePermission('SITE', 'READ'), siteController.get);
 
 router.get('/:id/assets', requirePermission('SITE', 'READ'), siteController.assets);
 
-router.put('/:id', requirePermission('SITE', 'UPDATE'), siteController.update);
+router.get('/:id/dependencies', requirePermission('SITE', 'DELETE'), siteController.dependencies);
+
+router.put('/:id',requirePermission('SITE', 'UPDATE'), siteController.update);
 
 router.delete('/:id', requirePermission('SITE', 'DELETE'), siteController.remove);
 

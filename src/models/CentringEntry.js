@@ -2,11 +2,13 @@ const { DataTypes, Model } = require('sequelize');
 const { sequelize } = require('../config/database');
 
 const STATUSES = ['active', 'archived'];
-const TYPES = ['purchase', 'dispatch', 'scrap', 'adjustment'];
+// issue / return: material handed from a site's store to its workers for a piece of work, and back (it stays the site's).
+// consume: material used up at work (cement and the like), recorded by a return.
+const TYPES = ['purchase', 'dispatch', 'scrap', 'adjustment', 'issue', 'return', 'consume'];
 const DISPATCH_STATUSES = ['in_transit', 'received', 'cancelled'];
 
 // Each kind of entry gets its own numbering, as in the Inventory module.
-const PREFIXES = { purchase: 'CPUR-', dispatch: 'CDSP-', scrap: 'CSCR-', adjustment: 'CADJ-' };
+const PREFIXES = { purchase: 'CPUR-', dispatch: 'CDSP-', scrap: 'CSCR-', adjustment: 'CADJ-', issue: 'CISS-', return: 'CRET-', consume: 'CUSE-' };
 
 // Why an adjustment was made, as a user chooses it. A stock count sets the stock to what was counted; "Lost" takes
 // material away. "Found" is never chosen: it is made when missing material of a dispatch turns up.
@@ -25,6 +27,8 @@ class CentringEntry extends Model {
       supplierId: this.supplierId,
       billNumber: this.billNumber,
       reason: this.reason,
+      purpose: this.purpose,
+      issuedTo: this.issuedTo,
       remarks: this.remarks,
       dispatchStatus: this.dispatchStatus,
       vehicleId: this.vehicleId,
@@ -72,6 +76,9 @@ CentringEntry.init(
     supplierId: { type: DataTypes.INTEGER.UNSIGNED, allowNull: true, references: { model: 'centring_suppliers', key: 'id' } },
     billNumber: { type: DataTypes.STRING(60), allowNull: true },
     reason: { type: DataTypes.STRING(40), allowNull: true },
+    // Issues only: the work the material was issued for, and who took it.
+    purpose: { type: DataTypes.STRING(255), allowNull: true },
+    issuedTo: { type: DataTypes.STRING(150), allowNull: true },
     remarks: { type: DataTypes.STRING(1000), allowNull: true },
     totalAmount: { type: DataTypes.DECIMAL(14, 2), allowNull: false, defaultValue: 0 },
     // Scrap only: what the scrapped material is worth as scrap (the sum of its lines).

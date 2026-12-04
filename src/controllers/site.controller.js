@@ -41,7 +41,12 @@ async function remove(req, res) {
     id: req.params.id,
     confirmation: req.body?.confirmation,
   });
-  res.status(200).json({ data, message: 'Site archived successfully' });
+  res.status(200).json({ data, message: 'Site deleted permanently' });
+}
+
+async function dependencies(req, res) {
+  const data = await siteService.getSiteDependencies({ tenantId: req.auth.tenantId, auth: req.auth, id: req.params.id });
+  res.status(200).json({ data, message: 'Site dependencies retrieved' });
 }
 
 async function restore(req, res) {
@@ -53,4 +58,4 @@ async function restore(req, res) {
   res.status(200).json({ data, message: 'Site restored successfully' });
 }
 
-module.exports = { list, get, assets, create, update, remove, restore };
+module.exports = { list, get, assets, dependencies, create, update, remove, restore };

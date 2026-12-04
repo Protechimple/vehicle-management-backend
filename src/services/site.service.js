@@ -2,12 +2,13 @@ const { Op } = require('sequelize');
 
 const { sequelize, Site, Vehicle, Machinery } = require('../models');
 const AppError = require('../utils/AppError');
-const { requireText, optionalText } = require('../utils/validation');
+const { requireLettersOnlyName, optionalLocation } = require('../utils/validation');
 const { parseListQuery, parseEnumFilter, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
 const { createTenantScopedRepository } = require('./tenantScopedRepository');
-const { archiveEntity, restoreEntity } = require('./archive.service');
-const { recordCreate, recordUpdate } = require('./audit.service');
+const { restoreEntity } = require('./archive.service');
+const { recordAudit, recordCreate, recordUpdate, snapshot } = require('./audit.service');
+const { findSiteDependencies, describeDependencies } = require('./siteDependencies');
 const { scopeToSite, assertSiteAllowed } = require('./siteAccess');
 
 const repo = createTenantScopedRepository(Site);
@@ -19,14 +20,15 @@ function toPublic(site) {
   return site.toPublicJSON();
 }
 
-function readSiteInput(payload, { partial = false } = {}) {
+// `current` is the saved site on an edit, so values saved before these rules can stay as they are.
+function readSiteInput(payload, { partial = false, current } = {}) {
   const input = {};
 
   if (!partial || payload.name !== undefined) {
-    input.name = requireText(payload.name, 'Name', { max: 150 });
+    input.name = requireLettersOnlyName(payload.name, 'Site name', { max: 150, current: current?.name });
   }
   if (!partial || payload.location !== undefined) {
-    input.location = optionalText(payload.location, 'Location', { max: 255 });
+    input.location = optionalLocation(payload.location, 'Location', { current: current?.location ?? undefined });
   }
 
   return input;
@@ -107,7 +109,7 @@ async function updateSite({ tenantId, auth, actingUserId, id, payload }) {
   if (!site) throw AppError.notFound('Site not found');
   assertSiteAllowed(auth, site.id, 'Site not found');
 
-  const input = readSiteInput(payload, { partial: true });
+  const input = readSiteInput(payload, { partial: true, current: site });
 
   const before = site.toJSON();
 
@@ -125,17 +127,52 @@ async function updateSite({ tenantId, auth, actingUserId, id, payload }) {
   return toPublic(updated);
 }
 
-async function deleteSite({ tenantId, actingUserId, id, confirmation }) {
-  const archived = await archiveEntity({
-    model: Site,
-    entityType: 'Site',
-    tenantId,
-    id,
-    confirmation,
-    performedBy: actingUserId,
-  });
+function cannotDeleteMessage(site, modules) {
+  return `"${site.name}" can't be deleted because it has records in: ${describeDependencies(modules)}.`;
+}
 
-  return toPublic(archived);
+async function getSiteDependencies({ tenantId, auth, id }) {
+  const site = await repo.findByPk(tenantId, id);
+  if (!site) throw AppError.notFound('Site not found');
+  assertSiteAllowed(auth, site.id, 'Site not found');
+
+  const modules = await findSiteDependencies(site.id);
+  return {
+    canDelete: modules.length === 0,
+    modules,
+    message: modules.length === 0 ? null : cannotDeleteMessage(site, modules),
+  };
+}
+
+// Permanent delete, only for a site nothing points at. The foreign keys on every site column are RESTRICT, so
+// even a record added between the check and the delete makes the database refuse rather than leave an orphan.
+async function deleteSite({ tenantId, auth, actingUserId, id, confirmation }) {
+  if (confirmation !== 'DELETE') throw AppError.badRequest('Type DELETE to confirm this action.');
+
+  try {
+    return await sequelize.transaction(async (transaction) => {
+      const site = await Site.findOne({ where: { tenantId, id }, transaction, lock: transaction.LOCK.UPDATE });
+      if (!site) throw AppError.notFound('Site not found');
+      assertSiteAllowed(auth, site.id, 'Site not found');
+
+      const dependencies = await findSiteDependencies(site.id, { transaction });
+      if (dependencies.length > 0) throw AppError.conflict(cannotDeleteMessage(site, dependencies));
+
+      const before = snapshot(site);
+      await site.destroy({ transaction });
+      await recordAudit(
+        { tenantId, entityType: 'Site', entityId: before.id, action: 'DELETED', before, performedBy: actingUserId },
+        { transaction }
+      );
+
+      return { id: before.id, name: before.name };
+    });
+  } catch (error) {
+    if (error.name === 'SequelizeForeignKeyConstraintError') {
+      throw AppError.conflict("This site can't be deleted because records are still linked to it.");
+    }
+    throw error;
+  }
 }
 
 async function restoreSite({ tenantId, actingUserId, id }) {
@@ -156,6 +193,7 @@ module.exports = {
   listAssetsAtSite,
   createSite,
   updateSite,
+  getSiteDependencies,
   deleteSite,
   restoreSite,
   assertSiteAssignable,
