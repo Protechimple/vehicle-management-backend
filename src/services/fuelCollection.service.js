@@ -2,7 +2,7 @@ const { Op, Transaction } = require('sequelize');
 
 const { sequelize, FuelCollection, FuelCollectionContainer, FuelStation, Vehicle, Site } = require('../models');
 const AppError = require('../utils/AppError');
-const { requireText, optionalText, requireNumber, optionalNumber, requireIdFilter } = require('../utils/validation');
+const { requireText, optionalText, optionalTextWithLetters, requireNumber, optionalNumber, requireIdFilter } = require('../utils/validation');
 const { parseListQuery, parseEnumFilter, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
 const { createTenantScopedRepository } = require('./tenantScopedRepository');
@@ -54,23 +54,24 @@ function toPublic(collection) {
 
 function readContainers(rawContainers) {
   if (!Array.isArray(rawContainers) || rawContainers.length === 0) {
-    throw AppError.badRequest('Add at least one row of cans (number of cans × litres in each)');
+    throw AppError.badRequest('Add at least one row of tanks (number of tanks × litres in each)');
   }
   if (rawContainers.length > MAX_CONTAINER_ROWS) {
-    throw AppError.badRequest(`A collection can have at most ${MAX_CONTAINER_ROWS} rows of cans`);
+    throw AppError.badRequest(`A collection can have at most ${MAX_CONTAINER_ROWS} rows of tanks`);
   }
   return rawContainers.map((raw, index) => {
-    const label = `Cans row ${index + 1}`;
-    const containerCount = requireNumber(raw?.containerCount, `${label}: number of cans`, { min: 1 });
+    const label = `Tanks row ${index + 1}`;
+    const containerCount = requireNumber(raw?.containerCount, `${label}: number of tanks`, { min: 1 });
     if (!Number.isInteger(containerCount)) {
-      throw AppError.badRequest(`${label}: number of cans must be a whole number`);
+      throw AppError.badRequest(`${label}: number of tanks must be a whole number`);
     }
-    const litresPerContainer = roundQuantity(requirePositive(raw?.litresPerContainer, `${label}: litres in each can`));
+    const litresPerContainer = roundQuantity(requirePositive(raw?.litresPerContainer, `${label}: litres in each tank`));
     return { containerCount, litresPerContainer };
   });
 }
 
-function readCollectionInput(payload) {
+// `current` is the saved collection on an edit, so a driver name or note saved before the letters rule can stay.
+function readCollectionInput(payload, current) {
   const containers = readContainers(payload.containers);
   const quantity = roundQuantity(containers.reduce((sum, c) => sum + c.containerCount * c.litresPerContainer, 0));
   const pricePerLitre = roundMoney(requirePositive(payload.pricePerLitre, 'Price per litre'));
@@ -84,8 +85,16 @@ function readCollectionInput(payload) {
       pricePerLitre,
       amount: roundMoney(quantity * pricePerLitre),
       billNumber: optionalText(payload.billNumber, 'Bill number', { max: 64 }),
-      driverName: optionalText(payload.driverName, 'Driver name', { max: 150 }),
-      notes: optionalText(payload.notes, 'Notes', { max: 2000 }),
+      driverName: optionalTextWithLetters(payload.driverName, 'Driver name', {
+        max: 150,
+        current: current?.driverName,
+        message: "Driver name can't be only numbers. Enter the driver's name",
+      }),
+      notes: optionalTextWithLetters(payload.notes, 'Notes', {
+        max: 2000,
+        current: current?.notes,
+        message: "Notes can't be only numbers. Write the note in words",
+      }),
     },
     carrierAssetId: requireText(payload.carrierAssetId, 'Carrier vehicle', { max: 64 }),
     containers,
@@ -222,7 +231,7 @@ async function updateFuelCollection({ tenantId, auth, actingUserId, id, payload 
     throw AppError.conflict('Only a collection that is still in transit can be edited');
   }
 
-  const { fields, carrierAssetId, containers } = readCollectionInput(payload);
+  const { fields, carrierAssetId, containers } = readCollectionInput(payload, collection);
   await assertStationUsable(tenantId, fields.fuelStationId);
   const carrier = await resolveCarrier(tenantId, carrierAssetId, collection.siteId);
 

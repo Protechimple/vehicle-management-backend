@@ -2,7 +2,14 @@ const { Op, Transaction, fn, col, where: sqlWhere } = require('sequelize');
 
 const { sequelize, ExternalFuelEntry, FuelStockLedger, Site } = require('../models');
 const AppError = require('../utils/AppError');
-const { requireText, optionalText, optionalNumber, optionalPhone } = require('../utils/validation');
+const {
+  requireText,
+  optionalText,
+  optionalTextWithLetters,
+  requireTextWithLetters,
+  optionalNumber,
+  optionalPhone,
+} = require('../utils/validation');
 const { parseListQuery, parseEnumFilter, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
 const { createTenantScopedRepository } = require('./tenantScopedRepository');
@@ -45,8 +52,51 @@ function readTime(value) {
   return `${value.trim().slice(0, 5)}:00`;
 }
 
-function normaliseVehicleNumber(value) {
-  return requireText(value, 'Vehicle number', { max: 32 }).replace(/\s+/g, ' ').toUpperCase();
+// A registration number such as "MH-12 AB-1234": letters, digits, spaces and hyphens, with at least one of each of
+// letters and digits. Keep in step with the form (ExternalFuelFormPage.jsx). `current` is the saved number on an edit.
+const VEHICLE_NUMBER_CHARACTERS = /^[A-Z0-9 -]+$/;
+
+function normaliseVehicleNumber(value, current) {
+  const number = requireText(value, 'Vehicle number', { max: 32 }).replace(/\s+/g, ' ').toUpperCase();
+  if (current != null && number === current) return number;
+  if (!VEHICLE_NUMBER_CHARACTERS.test(number) || !/[A-Z]/.test(number) || !/\d/.test(number)) {
+    throw AppError.badRequest('Enter a valid vehicle number, e.g. MH-12 AB-1234 (letters, numbers, spaces and - only)');
+  }
+  return number;
+}
+
+const ONLY_NUMBERS = (label) => `${label} can't be only numbers. Enter a name`;
+
+// Field-specific name rules (2026-12-07). Keep in step with the form (ExternalFuelFormPage.jsx). These apply on an edit
+// too: a saved value that breaks them has to be corrected before the entry can be saved again.
+const HAS_DIGIT = /\p{Nd}/u;
+const VEHICLE_NAME_CHARACTERS = /^[\p{L}\p{M} .\-'&()/]+$/u;
+const DRIVER_NAME = /^\p{L}[\p{L}\p{M}.]*( [\p{L}\p{M}.]+)*$/u;
+const tidy = (text) => (text === null ? null : text.replace(/\s+/g, ' '));
+
+// Vehicle name: no digits at all, e.g. "Tata Ace", "Swift Dzire".
+function readVehicleName(value) {
+  const name = tidy(optionalText(value, 'Vehicle name', { max: 100 }));
+  if (name === null) return null;
+  if (HAS_DIGIT.test(name)) throw AppError.badRequest("Vehicle name can't contain numbers. Use letters only, e.g. Tata Ace");
+  if (!/\p{L}/u.test(name) || !VEHICLE_NAME_CHARACTERS.test(name)) {
+    throw AppError.badRequest("Vehicle name can only contain letters, spaces and . - ' & ( ) /");
+  }
+  return name;
+}
+
+// Driver name: letters and spaces, with full stops for initials ("R. K. Patil"). No digits or other symbols.
+function readDriverName(value) {
+  const name = tidy(optionalText(value, 'Driver name', { max: 150 }));
+  if (name === null) return null;
+  if (HAS_DIGIT.test(name)) throw AppError.badRequest("Driver name can't contain numbers. Use letters only");
+  if (!DRIVER_NAME.test(name)) throw AppError.badRequest('Driver name can only contain letters, spaces and full stops, e.g. R. K. Patil');
+  return name;
+}
+
+// Party / company name: required, any text with at least one letter ("Shree Logistics", "A1 Transport"), not numbers only.
+function readPartyName(value) {
+  return tidy(requireTextWithLetters(value, 'Party / company name', { max: 150, message: ONLY_NUMBERS('Party / company name') }));
 }
 
 function readCategory(value) {
@@ -58,21 +108,26 @@ function readCategory(value) {
 }
 
 // Fields that can be set on create and changed later. Litres, site and fuel type are fixed once saved,
-// because they are what the stock movement was posted with.
-function readDetails(payload) {
+// because they are what the stock movement was posted with. `current` is the saved entry on an edit: an unchanged
+// vehicle number or "authorised by" saved before their rules can stay; the three name rules above always apply.
+function readDetails(payload, current) {
   const entryTime = readTime(payload.entryTime);
   const meterReading = optionalNumber(payload.meterReading, 'Meter reading', { min: 0, max: 999999999999 });
   return {
     entryDate: requireBusinessDate(payload.entryDate, 'Date'),
     ...(entryTime === undefined ? {} : { entryTime }),
-    vehicleNumber: normaliseVehicleNumber(payload.vehicleNumber),
-    vehicleName: optionalText(payload.vehicleName, 'Vehicle name', { max: 100 }),
+    vehicleNumber: normaliseVehicleNumber(payload.vehicleNumber, current?.vehicleNumber),
+    vehicleName: readVehicleName(payload.vehicleName),
     category: readCategory(payload.category),
-    partyName: requireText(payload.partyName, 'Party / company name', { max: 150 }),
-    driverName: optionalText(payload.driverName, 'Driver name', { max: 150 }),
+    partyName: readPartyName(payload.partyName),
+    driverName: readDriverName(payload.driverName),
     driverMobile: optionalPhone(payload.driverMobile, 'Driver mobile'),
     meterReading: meterReading == null ? null : roundMoney(meterReading),
-    authorisedBy: optionalText(payload.authorisedBy, 'Authorised by', { max: 150 }),
+    authorisedBy: optionalTextWithLetters(payload.authorisedBy, 'Authorised by', {
+      max: 150,
+      current: current?.authorisedBy,
+      message: ONLY_NUMBERS('Authorised by'),
+    }),
     referenceNumber: optionalText(payload.referenceNumber, 'Slip / reference number', { max: 64 }),
     notes: optionalText(payload.notes, 'Remarks', { max: 2000 }),
   };
@@ -239,7 +294,7 @@ async function updateExternalFuelEntry({ tenantId, auth, actingUserId, id, paylo
   assertUnchanged(payload, 'siteId', entry.siteId, `The site ${relocking}`, (v) => Number(v));
   assertUnchanged(payload, 'fuelType', entry.fuelType, `The fuel type ${relocking}`, (v) => String(v));
 
-  const changes = readDetails(payload);
+  const changes = readDetails(payload, entry);
 
   await sequelize.transaction(async (transaction) => {
     const locked = await ExternalFuelEntry.findOne({

@@ -6,8 +6,9 @@ const { can } = require('../config/permissions');
 const { todayDateOnly, roundMoney, roundQuantity } = require('./fuelCommon');
 const { readMonthRange, addMonths, monthsBetween, startOf } = require('./monthRange');
 
-// The cost chart shows at least this many months: a shorter period is shown with the months before it for context.
-const TREND_MONTHS = 6;
+// The cost chart always runs up to the current month and goes back at least this many months (further when the period
+// starts earlier), so picking an older period only moves the highlight: no month after it drops off the chart.
+const TREND_MONTHS = 12;
 
 function query(sql, replacements) {
   return sequelize.query(sql, { replacements, type: QueryTypes.SELECT });
@@ -45,18 +46,20 @@ async function fleetSummary(tenantId, siteClause, replacements) {
   };
 }
 
-// Month by month costs for the chart: the period's months, or the TREND_MONTHS months ending with it when it is shorter.
+// Month by month costs for the chart: from the period's start (or TREND_MONTHS back, if that is earlier) to this month.
 function chartMonths(range) {
-  return range.months.length >= TREND_MONTHS ? range.months : monthsBetween(addMonths(range.to, -(TREND_MONTHS - 1)), range.to);
+  const current = todayDateOnly().slice(0, 7);
+  const earliest = addMonths(current, -(TREND_MONTHS - 1));
+  return monthsBetween(range.from < earliest ? range.from : earliest, current);
 }
 
 async function monthlyTrend(tenantId, siteClause, replacements, range) {
   const now = new Date();
   const months = chartMonths(range);
   const first = startOf(months[0]);
-  const end = startOf(addMonths(range.to, 1));
+  const end = startOf(addMonths(months[months.length - 1], 1));
   const offsetMinutes = -now.getTimezoneOffset();
-  const dateRange = { ...replacements, fromDate: `${months[0]}-01`, today: range.toDate };
+  const dateRange = { ...replacements, fromDate: `${months[0]}-01`, today: todayDateOnly() };
   const timeRange = { ...replacements, offsetMinutes, fromAt: first, nowAt: end < now ? new Date(end.getTime() - 1) : now };
   const localMonth = (column) => `DATE_FORMAT(DATE_ADD(${column}, INTERVAL :offsetMinutes MINUTE), '%Y-%m')`;
 

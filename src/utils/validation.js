@@ -39,6 +39,23 @@ function optionalText(value, label, { max = 255 } = {}) {
   return requireText(value, label, { max });
 }
 
+// Free text that must say something in words: at least one letter, so "12345" or "12-34" is refused. Digits mixed
+// with words ("Bill 42 lost") are fine. `current` is the saved value on an edit, so text saved before this rule can
+// stay as it is.
+function assertHasLetters(text, label, { current, message } = {}) {
+  if (text === null || (current != null && text === current)) return text;
+  if (!/\p{L}/u.test(text)) throw AppError.badRequest(message ?? `${label} can't be only numbers. Use words`);
+  return text;
+}
+
+function optionalTextWithLetters(value, label, { max = 255, ...rest } = {}) {
+  return assertHasLetters(optionalText(value, label, { max }), label, rest);
+}
+
+function requireTextWithLetters(value, label, { max = 255, ...rest } = {}) {
+  return assertHasLetters(requireText(value, label, { max }), label, rest);
+}
+
 function isBlankString(value) {
   return typeof value === 'string' && value.trim() === '';
 }
@@ -152,6 +169,8 @@ module.exports = {
   requireEmail,
   requirePassword,
   optionalText,
+  optionalTextWithLetters,
+  requireTextWithLetters,
   requireNumber,
   optionalNumber,
   optionalEmail,

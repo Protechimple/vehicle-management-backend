@@ -3,7 +3,7 @@ const { Op, Transaction } = require('sequelize');
 const { sequelize, FuelTransaction, FuelStation, Vehicle, Machinery } = require('../models');
 const { machineAssetIdsMatchingRcpl, vehicleAssetIdsMatchingRegistration } = require('./assetIdentifier.service');
 const AppError = require('../utils/AppError');
-const { requireText, optionalText, requireNumber, optionalNumber } = require('../utils/validation');
+const { requireText, optionalText, optionalTextWithLetters, requireNumber, optionalNumber } = require('../utils/validation');
 const { parseListQuery, parseEnumFilter, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
 const { createTenantScopedRepository } = require('./tenantScopedRepository');
@@ -64,13 +64,18 @@ function readTime(value) {
   return `${value.trim().slice(0, 5)}:00`;
 }
 
-function readCommonInput(payload) {
+// `current` is the saved entry on an edit, so a note saved before the letters rule can stay as it is.
+function readCommonInput(payload, current) {
   const txnTime = readTime(payload.txnTime);
   return {
     txnDate: requireBusinessDate(payload.txnDate, 'Date'),
     ...(txnTime === undefined ? {} : { txnTime }),
     meterReading: roundMoney(requireNumber(payload.meterReading, 'Meter reading', { min: 0 })),
-    notes: optionalText(payload.notes, 'Notes', { max: 2000 }),
+    notes: optionalTextWithLetters(payload.notes, 'Notes', {
+      max: 2000,
+      current: current?.notes,
+      message: "Notes can't be only numbers. Write the note in words",
+    }),
   };
 }
 
@@ -416,7 +421,7 @@ async function updateFuelTransaction({ tenantId, auth, actingUserId, id, payload
     throw AppError.conflict('A deleted fuel entry cannot be edited');
   }
 
-  const common = readCommonInput(payload);
+  const common = readCommonInput(payload, record);
   let changes;
 
   if (record.source === 'SITE_STOCK') {

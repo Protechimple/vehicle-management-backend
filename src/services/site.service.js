@@ -34,6 +34,33 @@ function readSiteInput(payload, { partial = false, current } = {}) {
   return input;
 }
 
+// Site names are unique within the organisation, archived sites included. The match ignores case (the column's
+// collation does), so "D-mart" and "d-mart" clash. The unique index uq_sites_tenant_name stops two saves at once.
+function duplicateNameMessage(name, clash) {
+  return clash?.status === 'archived'
+    ? `An archived site named "${clash.name}" already exists. Restore it from the Archived list, or choose a different name.`
+    : `A site named "${clash?.name ?? name}" already exists. Choose a different name.`;
+}
+
+async function assertSiteNameAvailable(tenantId, name, { excludeId, transaction } = {}) {
+  const clash = await Site.findOne({
+    where: { tenantId, name, ...(excludeId ? { id: { [Op.ne]: excludeId } } : {}) },
+    attributes: ['id', 'name', 'status'],
+    transaction,
+  });
+  if (clash) throw AppError.conflict(duplicateNameMessage(name, clash));
+}
+
+// Turns the unique index's refusal (a save that raced another with the same name) into the same clear message.
+async function saveSite(name, work) {
+  try {
+    return await sequelize.transaction(work);
+  } catch (error) {
+    if (error.name === 'SequelizeUniqueConstraintError') throw AppError.conflict(duplicateNameMessage(name));
+    throw error;
+  }
+}
+
 async function listSites({ tenantId, auth, query }) {
   const { page, limit, offset, order } = parseListQuery(query, {
     sortableFields: SORTABLE_FIELDS,
@@ -86,7 +113,8 @@ async function listAssetsAtSite({ tenantId, auth, siteId }) {
 async function createSite({ tenantId, actingUserId, payload }) {
   const input = readSiteInput(payload);
 
-  const site = await sequelize.transaction(async (transaction) => {
+  const site = await saveSite(input.name, async (transaction) => {
+    await assertSiteNameAvailable(tenantId, input.name, { transaction });
     const created = await repo.create(
       tenantId,
       { ...input, createdBy: actingUserId, updatedBy: actingUserId },
@@ -113,7 +141,8 @@ async function updateSite({ tenantId, auth, actingUserId, id, payload }) {
 
   const before = site.toJSON();
 
-  const updated = await sequelize.transaction(async (transaction) => {
+  const updated = await saveSite(input.name ?? site.name, async (transaction) => {
+    if (input.name !== undefined) await assertSiteNameAvailable(tenantId, input.name, { excludeId: site.id, transaction });
     await site.update({ ...input, updatedBy: actingUserId }, { transaction });
 
     await recordUpdate(
