@@ -11,6 +11,7 @@ const { recordCreate, recordUpdate } = require('./audit.service');
 const { assertSiteAllowed, assertEitherSiteAllowed, allowedSiteIds, siteCondition, ownSiteFor } = require('./siteAccess');
 const { assertSiteAssignable } = require('./site.service');
 const { postInventoryTransaction, costPiecesOf, postingTime } = require('./inventoryTransaction.service');
+const { attachBatchCost } = require('./stockBatch.service');
 const { assertItemsCanTakeStock } = require('./masterData');
 const { requireBusinessDate, todayDateOnly } = require('./fuelCommon');
 
@@ -126,7 +127,10 @@ async function getStockTransfer({ tenantId, auth, id }) {
   const transfer = await repo.findByPk(tenantId, id, { include: [...WITH_SITES, WITH_ITEMS] });
   if (!transfer) throw AppError.notFound('Stock transfer not found');
   assertEitherSiteAllowed(auth, transfer.fromSiteId, transfer.toSiteId, 'Stock transfer not found');
-  return toPublic(transfer);
+  const json = toPublic(transfer);
+  // The purchase batches each line left the sending site from; the same batches, at the same cost, reach the other site.
+  await attachBatchCost(tenantId, json.items ?? [], 'transferOutTransactionId');
+  return json;
 }
 
 // Dispatch: the stock leaves the sending site now, dated the transfer date, so it can't be issued again from there.

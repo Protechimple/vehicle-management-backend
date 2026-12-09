@@ -21,10 +21,9 @@ const {
   incomingRows,
   holdingsWithStoreAt,
   storeAt,
-  lastRatesAt,
   averageRate,
-  valueOut,
 } = require('./centringStock');
+const batches = require('./centringBatches');
 
 // Centring Inventory, site by site. Material is bought into a site, used there, carried to the next site and used again,
 // until it is scrapped:
@@ -65,13 +64,6 @@ function siteName(names, id) {
 }
 
 const num = (value) => (value == null ? 0 : Number(value));
-
-// The share of `amount` that `part` of `whole` carries; all of it when the part is the whole.
-function shareOf(amount, part, whole) {
-  if (!(whole > 0)) return 0;
-  if (roundQuantity(whole - part) <= 0) return roundMoney(amount);
-  return roundMoney((amount * part) / whole);
-}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The sites a user picks from: their own, or every active site for the Admin. A dispatch may go to any active site.
@@ -117,9 +109,10 @@ async function getStock({ tenantId, auth, query }) {
   const search = typeof query.search === 'string' ? query.search.trim() : '';
   if (search) itemWhere.itemName = { [Op.like]: containsPattern(search) };
 
-  const [items, names] = await Promise.all([
+  const [items, names, heldBatches] = await Promise.all([
     CentringItem.findAll({ where: itemWhere, include: itemInclude, order: [['itemName', 'ASC']] }),
     siteNamesById(tenantId, rows.map((r) => r.siteId)),
+    withCost ? batches.siteBatchHoldings(tenantId, siteIds) : new Map(),
   ]);
 
   const byItem = new Map();
@@ -136,7 +129,8 @@ async function getStock({ tenantId, auth, query }) {
           withWorkers: r.withWorkers,
           available: roundQuantity(r.quantity - r.withWorkers),
           incoming: r.incoming,
-          ...(withCost ? { averageRate: averageRate(r), value: r.value } : {}),
+          // The batches held, each at its own purchase cost — what the value is made of.
+          ...(withCost ? { averageRate: averageRate(r), value: r.value, batches: heldBatches.get(`${r.siteId}:${r.itemId}`) ?? [] } : {}),
         }))
         .sort((a, b) => a.siteName.localeCompare(b.siteName));
       const quantity = roundQuantity(sites.reduce((sum, s) => sum + s.quantity, 0));
@@ -308,20 +302,39 @@ function assertEnough(lines, available, itemsById, place) {
   }
 }
 
-// The lines as saved, with their direction and value. Everything is valued from the one site the material is at — the
-// site of a scrap or adjustment, or the site a dispatch leaves — never from another site's prices:
-//   purchase          — at its price incl. tax
-//   dispatch          — at the sending site's average rate; what arrives carries its share of that to the other site
-//   scrap, loss       — at that site's average rate (the last of it takes whatever value the site has left)
-//   stock found       — at that site's average rate; if it holds none, the rate it last came in at; if it never came
-//                       to this site, the rate entered on the count
-async function valueLines(tenantId, entry, itemsById, siteNames, transaction) {
+// The lines as saved, with their direction and value. Every line that takes material from a site takes purchase batches,
+// oldest first, each at its own cost incl. GST — never an average or a latest rate. Its amount is the sum of those
+// batches (`pieces`, saved with the entry):
+//   purchase          — at its price incl. tax; it becomes a new batch
+//   dispatch          — the sending site's oldest batches; the same batches reach the other site
+//   scrap, loss, used — that site's oldest batches; from a return, the very batches that came back (`forced`)
+//   issue             — the store's oldest batches, handed to the workers (the site still holds them)
+//   stock found       — a new batch at the rate of the last purchase batch that came to this site; if none ever did,
+//                       the rate entered on the count
+async function valueLines(tenantId, entry, itemsById, siteNames, transaction, forced = null) {
   if (entry.entryType === 'purchase') {
     return entry.lines.map((l) => ({ ...l, direction: 'in', amount: roundMoney(l.quantity * l.unitPrice * (1 + l.taxPercent / 100)) }));
   }
 
   const source = entry.from ?? entry.to;
   const place = siteNames.get(source) ?? 'this site';
+  // The batches `quantity` of an item leaves the store with on the entry's date, oldest first.
+  const pick = async (itemId, quantity) => {
+    if (forced?.has(itemId)) return forced.get(itemId);
+    try {
+      return await batches.pickOldestFirst(tenantId, { siteId: source, itemId, quantity, date: entry.entryDate }, transaction);
+    } catch (error) {
+      if (!(error instanceof batches.NotThereOnDate)) throw error;
+      const item = itemsById.get(itemId);
+      throw AppError.conflict(
+        `On ${entry.entryDate} only ${formatQuantity(error.availableThen, item.unit)} of ${item.itemName} could be taken from the store at ${place}. Material that came later can't be used on an earlier date, and material that a later entry used can't be taken again. Use a later date.`
+      );
+    }
+  };
+  const priced = (l, pieces) => {
+    const amount = roundMoney(pieces.reduce((sum, p) => sum + p.amount, 0));
+    return { ...l, unitPrice: roundUnitCost(amount / l.quantity), taxPercent: 0, amount, pieces };
+  };
   const itemIds = entry.lines.map((l) => l.itemId);
   const held = await holdingsWithStoreAt(tenantId, source, itemIds, transaction);
   const holdingOf = (itemId) => held.get(itemId) ?? { quantity: 0, value: 0, store: 0 };
@@ -337,34 +350,34 @@ async function valueLines(tenantId, entry, itemsById, siteNames, transaction) {
       .filter((l) => l.quantity > 0);
     if (lines.length === 0) throw AppError.badRequest('The counted quantities match the stock, so there is nothing to adjust.');
 
-    const lastRates = await lastRatesAt(tenantId, source, lines.filter((l) => l.direction === 'in').map((l) => l.itemId), transaction);
-    return lines.map(({ enteredRate, ...l }) => {
-      const holding = holdingOf(l.itemId);
-      let amount;
-      if (l.direction === 'out') amount = valueOut(l.quantity, holding);
-      else {
-        let rate = holding.quantity > 0 ? averageRate(holding) : lastRates.get(l.itemId);
-        if (rate == null) rate = enteredRate;
-        if (rate == null) {
-          const item = itemsById.get(l.itemId);
-          throw AppError.badRequest(`${item.itemName} has never been at ${place}, so it has no rate there. Enter its rate on the count.`);
-        }
-        amount = roundMoney(l.quantity * rate);
+    const valued = [];
+    for (const { enteredRate, ...l } of lines) {
+      if (l.direction === 'out') {
+        valued.push(priced(l, await pick(l.itemId, l.quantity)));
+        continue;
       }
-      return { ...l, unitPrice: roundUnitCost(amount / l.quantity), taxPercent: 0, amount };
-    });
+      // Found on the count: a new batch, at the rate of this site's last purchase batch (never an average).
+      let rate = await batches.lastPurchaseRate(tenantId, { siteId: source, itemId: l.itemId }, transaction);
+      if (rate == null) rate = enteredRate;
+      if (rate == null) {
+        const item = itemsById.get(l.itemId);
+        throw AppError.badRequest(`No purchased ${item.itemName} has come to ${place}, so it has no purchase rate there. Enter its rate on the count.`);
+      }
+      const amount = roundMoney(l.quantity * rate);
+      valued.push({ ...l, unitPrice: roundUnitCost(rate), taxPercent: 0, amount, newBatch: { kind: 'found', unitPrice: roundUnitCost(rate), taxPercent: 0 } });
+    }
+    return valued;
   }
 
   assertEnough(entry.lines, new Map([...held].map(([itemId, h]) => [itemId, h.store])), itemsById, place);
-  // An issue moves material from the store to the workers: the site keeps it, so it carries no value.
-  if (entry.entryType === 'issue') return entry.lines.map((l) => ({ ...l, direction: 'out', unitPrice: 0, taxPercent: 0, amount: 0 }));
+  // An issue moves material from the store to the workers: the site keeps it (its value does not change), but the
+  // batches it handed over, and what they cost, are kept with it.
   // A dispatch's lines are what reaches the receiving site (and leaves the sending one); scrap and losses take stock
-  // away. Either way the value is what the material is worth at the site it leaves.
+  // away. Either way the value is that of the batches that leave.
   const direction = entry.entryType === 'dispatch' ? 'in' : 'out';
-  return entry.lines.map((l) => {
-    const amount = valueOut(l.quantity, holdingOf(l.itemId));
-    return { ...l, direction, unitPrice: roundUnitCost(amount / l.quantity), taxPercent: 0, amount };
-  });
+  const valued = [];
+  for (const l of entry.lines) valued.push(priced({ ...l, direction }, await pick(l.itemId, l.quantity)));
+  return valued;
 }
 
 async function createEntry({ tenantId, auth, actingUserId, payload }) {
@@ -415,25 +428,60 @@ async function saveEntry(tenantId, actingUserId, entry, lines, transaction) {
     },
     { transaction }
   );
-  await CentringEntryLine.bulkCreate(
-    lines.map((l) => ({
-      tenantId,
-      entryId: saved.id,
-      itemId: l.itemId,
-      direction: l.direction,
-      quantity: l.quantity,
-      unitPrice: l.unitPrice,
-      taxPercent: l.taxPercent,
-      amount: l.amount,
-      scrapValue: isScrap ? l.scrapValue : null,
-      damagedQuantity: l.damagedQuantity ?? null,
-      lostQuantity: l.lostQuantity ?? null,
-      usedQuantity: l.usedQuantity ?? null,
-    })),
-    { transaction }
-  );
-  await recordCreate({ tenantId, entityType: 'CentringEntry', entityId: saved.id, performedBy: actingUserId, after: { ...saved.toPublicJSON(), lines } }, { transaction });
+  const moves = [];
+  for (const l of lines) {
+    const savedLine = await CentringEntryLine.create(
+      {
+        tenantId,
+        entryId: saved.id,
+        itemId: l.itemId,
+        direction: l.direction,
+        quantity: l.quantity,
+        unitPrice: l.unitPrice,
+        taxPercent: l.taxPercent,
+        amount: l.amount,
+        scrapValue: isScrap ? l.scrapValue : null,
+        damagedQuantity: l.damagedQuantity ?? null,
+        lostQuantity: l.lostQuantity ?? null,
+        usedQuantity: l.usedQuantity ?? null,
+      },
+      { transaction }
+    );
+    moves.push(...(await batchMovesOf(tenantId, saved, l, savedLine.id, transaction)));
+  }
+  await batches.writeMoves(tenantId, moves, transaction);
+  const logged = lines.map(({ pieces, newBatch, ...l }) => ({ ...l, ...(pieces ? { batches: pieces.map((p) => ({ batchId: p.batchId, quantity: p.quantity, amount: p.amount })) } : {}) }));
+  await recordCreate({ tenantId, entityType: 'CentringEntry', entityId: saved.id, performedBy: actingUserId, after: { ...saved.toPublicJSON(), lines: logged } }, { transaction });
   return saved;
+}
+
+// The batch moves one saved line makes (see centringBatches.js). A purchase, and stock found on a count, start a batch.
+async function batchMovesOf(tenantId, entry, line, lineId, transaction) {
+  const base = { entryId: entry.id, lineId, itemId: line.itemId, moveDate: entry.entryDate };
+  const at = (siteId, extra) => ({ ...base, siteId, ...extra });
+  if (entry.entryType === 'purchase' || line.newBatch) {
+    const spec = line.newBatch ?? { kind: 'purchase', unitPrice: line.unitPrice, taxPercent: line.taxPercent };
+    const batch = await batches.createBatch(tenantId, { itemId: line.itemId, originEntryId: entry.id, originLineId: lineId, batchDate: entry.entryDate, ...spec }, transaction);
+    return [at(entry.toSiteId, { batchId: batch.id, quantity: line.quantity, amount: line.amount })];
+  }
+  const pieces = line.pieces ?? [];
+  switch (entry.entryType) {
+    case 'dispatch':
+      return pieces.map((p) => at(entry.fromSiteId, { batchId: p.batchId, leg: 1, quantity: -p.quantity, amount: -p.amount }));
+    case 'issue':
+      return pieces.flatMap((p) => [
+        at(entry.toSiteId, { batchId: p.batchId, quantity: -p.quantity, amount: -p.amount }),
+        at(entry.toSiteId, { batchId: p.batchId, place: 'workers', quantity: p.quantity, amount: p.amount }),
+      ]);
+    case 'return':
+      return pieces.flatMap((p) => [
+        at(entry.toSiteId, { batchId: p.batchId, place: 'workers', quantity: -p.quantity, amount: -p.amount }),
+        at(entry.toSiteId, { batchId: p.batchId, quantity: p.quantity, amount: p.amount }),
+      ]);
+    default:
+      // scrap, used at work, loss, stock count short: out of the store.
+      return pieces.map((p) => at(entry.toSiteId, { batchId: p.batchId, quantity: -p.quantity, amount: -p.amount }));
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -497,6 +545,9 @@ async function returnIssue({ tenantId, auth, actingUserId, id, payload }) {
     const back = await returnedSoFar(tenantId, [issue.id], transaction);
 
     const lines = [];
+    // For each item, the batches that came back (oldest of what this issue still has with the workers first) and, of
+    // them, which leave again as used, damaged and lost — those exact batches, at their own cost.
+    const goingOut = { used: new Map(), damaged: new Map(), lost: new Map() };
     for (const [itemId, input] of given) {
       const line = issueLines.find((l) => l.itemId === itemId);
       const item = itemsById.get(itemId);
@@ -510,7 +561,21 @@ async function returnIssue({ tenantId, auth, actingUserId, id, payload }) {
             : `${item.itemName}: everything issued has already been returned`
         );
       }
-      lines.push({ itemId, quantity: total, direction: 'in', unitPrice: 0, taxPercent: 0, amount: 0, damagedQuantity: input.damaged, lostQuantity: input.lost, usedQuantity: input.used });
+      const withWorkers = await batches.withWorkersOfIssue(tenantId, { issueId: issue.id, itemId }, transaction);
+      const { pieces, left } = batches.takeOldestFirst(withWorkers, total);
+      if (left > batches.EPSILON) throw AppError.conflict(`${item.itemName}: the batches issued on ${issue.entryNumber} could not be found. Ask the Admin to check this issue.`);
+      let remaining = pieces.map((p) => ({ ...p }));
+      for (const kind of ['used', 'damaged', 'lost']) {
+        if (input[kind] <= 0) continue;
+        const taken = batches.takeOldestFirst(remaining, input[kind]);
+        goingOut[kind].set(itemId, taken.pieces);
+        remaining = remaining.map((r) => {
+          const t = taken.pieces.find((p) => p.batchId === r.batchId);
+          return t ? { ...r, quantity: roundQuantity(r.quantity - t.quantity), amount: roundMoney(r.amount - t.amount) } : r;
+        });
+      }
+      const amount = roundMoney(pieces.reduce((sum, p) => sum + p.amount, 0));
+      lines.push({ itemId, quantity: total, direction: 'in', unitPrice: roundUnitCost(amount / total), taxPercent: 0, amount, pieces, damagedQuantity: input.damaged, lostQuantity: input.lost, usedQuantity: input.used });
     }
 
     const common = { entryDate, from: null, to: issue.toSiteId, remarks };
@@ -521,17 +586,17 @@ async function returnIssue({ tenantId, auth, actingUserId, id, payload }) {
     const damaged = [...given].filter(([, g]) => g.damaged > 0).map(([itemId, g]) => ({ itemId, quantity: g.damaged, scrapValue: g.scrapValue }));
     if (damaged.length) {
       const scrap = { ...common, entryType: 'scrap', relatedEntryId: saved.id, remarks: `Damaged at work (${note})`, lines: damaged };
-      await saveEntry(tenantId, actingUserId, scrap, await valueLines(tenantId, scrap, itemsById, siteNames, transaction), transaction);
+      await saveEntry(tenantId, actingUserId, scrap, await valueLines(tenantId, scrap, itemsById, siteNames, transaction, goingOut.damaged), transaction);
     }
     const lost = [...given].filter(([, g]) => g.lost > 0).map(([itemId, g]) => ({ itemId, quantity: g.lost }));
     if (lost.length) {
       const loss = { ...common, entryType: 'adjustment', reason: 'Lost', relatedEntryId: saved.id, remarks: `Lost at work (${note})`, lines: lost };
-      await saveEntry(tenantId, actingUserId, loss, await valueLines(tenantId, loss, itemsById, siteNames, transaction), transaction);
+      await saveEntry(tenantId, actingUserId, loss, await valueLines(tenantId, loss, itemsById, siteNames, transaction, goingOut.lost), transaction);
     }
     const usedUp = [...given].filter(([, g]) => g.used > 0).map(([itemId, g]) => ({ itemId, quantity: g.used }));
     if (usedUp.length) {
       const consume = { ...common, entryType: 'consume', relatedEntryId: saved.id, remarks: `Used at work (${note})`, lines: usedUp };
-      await saveEntry(tenantId, actingUserId, consume, await valueLines(tenantId, consume, itemsById, siteNames, transaction), transaction);
+      await saveEntry(tenantId, actingUserId, consume, await valueLines(tenantId, consume, itemsById, siteNames, transaction, goingOut.used), transaction);
     }
     return saved.id;
   });
@@ -573,6 +638,7 @@ async function receiveDispatch({ tenantId, auth, actingUserId, id, payload }) {
 
     const before = { ...entry.toPublicJSON() };
     const counted = [];
+    const moves = [];
     for (const line of lines) {
       const item = itemsById.get(line.itemId);
       const input = given.get(line.itemId);
@@ -582,11 +648,21 @@ async function receiveDispatch({ tenantId, auth, actingUserId, id, payload }) {
         throw AppError.badRequest(`${item.itemName}: received cannot be more than the ${formatQuantity(sent, item.unit)} sent`);
       }
       const short = roundQuantity(sent - input.receivedQuantity) > 0;
-      const receivedAmount = shareOf(Number(line.amount), input.receivedQuantity, sent);
+      // What arrived is the oldest of the batches sent, each at its own cost; the rest of the batches are missing.
+      const sentBatches = await batches.dispatchLineBatches(tenantId, { dispatchId: entry.id, lineId: line.id, itemId: line.itemId }, transaction);
+      const arrived = batches.takeOldestFirst(
+        sentBatches.map((b) => ({ batchId: b.batchId, quantity: b.sent, amount: b.sentAmount, unitCost: b.unitCost })),
+        input.receivedQuantity
+      ).pieces;
+      const receivedAmount = roundMoney(arrived.reduce((sum, p) => sum + p.amount, 0));
+      for (const p of arrived) {
+        moves.push({ batchId: p.batchId, entryId: entry.id, lineId: line.id, siteId: entry.toSiteId, itemId: line.itemId, quantity: p.quantity, amount: p.amount, moveDate: receivedDate });
+      }
       await line.update({ receivedQuantity: input.receivedQuantity, receivedAmount, shortageNote: short ? input.note : null }, { transaction });
       counted.push({ itemId: line.itemId, sent, received: input.receivedQuantity, receivedAmount, shortageNote: short ? input.note : null });
     }
 
+    await batches.writeMoves(tenantId, moves, transaction);
     await entry.update(
       { dispatchStatus: 'received', receivedDate, receivedAt: new Date(), receivedBy: actingUserId, receiveRemarks: remarks },
       { transaction }
@@ -765,7 +841,13 @@ async function markFound({ tenantId, auth, actingUserId, id, payload }) {
     if (quantity > missing.quantity) throw AppError.badRequest(`Only ${formatQuantity(missing.quantity, item.unit)} of ${item.itemName} is missing`);
     await assertSitesActive(tenantId, [entry.toSiteId], transaction);
 
-    const amount = shareOf(missing.value, quantity, missing.quantity);
+    // What turned up is the oldest of the batches that went missing, each at its own cost.
+    const missingBatches = (await batches.dispatchLineBatches(tenantId, { dispatchId: entry.id, lineId: line.id, itemId }, transaction)).filter((b) => b.missing > 0);
+    const foundPieces = batches.takeOldestFirst(
+      missingBatches.map((b) => ({ batchId: b.batchId, quantity: b.missing, amount: b.missingAmount, unitCost: b.unitCost })),
+      quantity
+    ).pieces;
+    const amount = roundMoney(foundPieces.reduce((sum, p) => sum + p.amount, 0));
     const entryNumber = await nextSequentialCode(CentringEntry, 'entryNumber', CentringEntry.PREFIXES.adjustment, { tenantId, transaction });
     const saved = await CentringEntry.create(
       {
@@ -784,7 +866,12 @@ async function markFound({ tenantId, auth, actingUserId, id, payload }) {
       { transaction }
     );
     const savedLine = { itemId, direction: 'in', quantity, unitPrice: roundUnitCost(amount / quantity), taxPercent: 0, amount };
-    await CentringEntryLine.create({ tenantId, entryId: saved.id, ...savedLine }, { transaction });
+    const createdLine = await CentringEntryLine.create({ tenantId, entryId: saved.id, ...savedLine }, { transaction });
+    await batches.writeMoves(
+      tenantId,
+      foundPieces.map((p) => ({ batchId: p.batchId, entryId: saved.id, lineId: createdLine.id, siteId: entry.toSiteId, itemId, quantity: p.quantity, amount: p.amount, moveDate: entryDate })),
+      transaction
+    );
     await recordCreate({ tenantId, entityType: 'CentringEntry', entityId: saved.id, performedBy: actingUserId, after: { ...saved.toPublicJSON(), lines: [savedLine] } }, { transaction });
     return saved.id;
   });
@@ -848,6 +935,9 @@ async function decorate(tenantId, auth, entries) {
     foundSoFar(tenantId, dispatchIds),
     returnedSoFar(tenantId, issueIds),
   ]);
+  const typeOf = new Map(entries.map((e) => [e.id, e.entryType]));
+  // Batch by batch: which purchase each part of every line came from, at that purchase's own cost.
+  const costs = withCost ? await batches.lineBatchCosts(tenantId, lines.map((l) => l.id)) : null;
   const linesByEntry = new Map();
   for (const l of lines) {
     const isDispatch = dispatchIds.includes(l.entryId);
@@ -900,6 +990,8 @@ async function decorate(tenantId, auth, entries) {
               amount: Number(l.amount),
               ...(isDispatch ? { receivedAmount: l.receivedAmount == null ? null : Number(l.receivedAmount), missingValue: missing.value } : {}),
               ...(l.scrapValue != null ? { scrapValue: Number(l.scrapValue) } : {}),
+              batches: batches.linePieces(costs.get(l.id), typeOf.get(l.entryId)),
+              ...(isDispatch ? { receivedBatches: batches.linePieces(costs.get(l.id), 'dispatch', { arrived: true }) } : {}),
             }
           : {}),
       },
@@ -1017,10 +1109,9 @@ async function getEntry({ tenantId, auth, id }) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Deleting an entry undoes it. That is refused when the stock it brought to a site has since been used, or when a later
-// entry was valued at that same site's rate, which this entry helped make. Only that one site is looked at: what
-// happens at other sites never stops a delete. A received dispatch whose missing material was found needs its "Found"
-// adjustments deleted first.
+// Deleting an entry undoes it, batch by batch. That is refused when a batch it brought somewhere has since been used
+// there (any batch, at any site, would go below zero on some day), or when a later stock count at the site counted
+// what it brought. A received dispatch whose missing material was found needs its "Found" adjustments deleted first.
 
 async function deleteEntry({ tenantId, auth, actingUserId, id, confirmation }) {
   if (confirmation !== 'DELETE') throw AppError.badRequest('Type DELETE to confirm this action.');
@@ -1066,14 +1157,12 @@ async function deleteEntry({ tenantId, auth, actingUserId, id, confirmation }) {
         }
       }
     }
-    // A return changes no value, so no later entry was valued from it.
+    // A later stock count at this site counted what this entry brought, so it goes first. "Later" is by the time each
+    // was recorded, as the database keeps it (to the second); within the same second, by the order they were saved in.
     if (added.length && entry.entryType !== 'return') {
       const site = entry.toSiteId;
       const place = siteName(await siteNamesById(tenantId, [site]), site);
 
-      // Later entries valued at this site's rate: anything that took these items from it, and stock counts there.
-      // "Later" is by the time each was recorded, as the database keeps it (to the second); within the same second, by
-      // the order they were saved in.
       const [later] = await sequelize.query(
         `SELECT x.item_id AS itemId, e2.entry_number AS entryNumber
            FROM (${LEGS_SQL}) x
@@ -1081,19 +1170,31 @@ async function deleteEntry({ tenantId, auth, actingUserId, id, confirmation }) {
            JOIN (SELECT ${isDispatch ? 'received_at' : 'created_at'} AS at FROM centring_entries WHERE id = :id) self
           WHERE x.site_id = :site AND x.item_id IN (:itemIds) AND x.entry_id <> :id
             AND (x.moved_at > self.at OR (x.moved_at = self.at AND x.entry_id > :id))
-            AND (x.quantity < 0 OR (e2.entry_type = 'adjustment' AND e2.reason = 'Stock count'))
+            AND e2.entry_type = 'adjustment' AND e2.reason = 'Stock count'
           ORDER BY x.moved_at ASC, x.entry_id ASC
           LIMIT 1`,
         { replacements: { tenantId, site, itemIds: added.map((l) => l.itemId), id: entry.id }, type: QueryTypes.SELECT, transaction }
       );
       if (later) {
         throw AppError.conflict(
-          `${entry.entryNumber} can't be deleted: ${later.entryNumber}, a later entry for ${itemsById.get(Number(later.itemId)).itemName} at ${place}, was valued at that site's rate, which ${entry.entryNumber} is part of. Delete ${later.entryNumber} first.`
+          `${entry.entryNumber} can't be deleted: ${later.entryNumber}, a later stock count of ${itemsById.get(Number(later.itemId)).itemName} at ${place}, counted what ${entry.entryNumber} brought. Delete ${later.entryNumber} first.`
         );
       }
     }
 
     await entry.update({ status: 'archived', archivedAt: new Date(), archivedBy: actingUserId }, { transaction });
+    // Without this entry, every batch it moved must still be there wherever and whenever a later entry took it.
+    const short = await batches.firstShortfall(tenantId, await batches.batchIdsOfEntry(tenantId, entry.id, transaction), transaction);
+    if (short) {
+      const [names, taker] = await Promise.all([
+        siteNamesById(tenantId, [short.siteId]),
+        short.takenBy ? CentringEntry.findOne({ where: { tenantId, id: short.takenBy }, attributes: ['entryNumber'], transaction }) : null,
+      ]);
+      const item = itemsById.get(short.itemId);
+      throw AppError.conflict(
+        `${entry.entryNumber} can't be deleted: ${taker ? `${taker.entryNumber} later used` : 'a later entry used'} the ${item?.itemName ?? 'material'} it brought to ${siteName(names, short.siteId)}. Delete ${taker ? taker.entryNumber : 'that entry'} first.`
+      );
+    }
     await recordArchive({ tenantId, entityType: 'CentringEntry', entityId: entry.id, performedBy: actingUserId }, { transaction });
   });
 
@@ -1318,6 +1419,7 @@ async function getTransactions({ tenantId, auth, query }) {
   const supplierNames = new Map(suppliers.map((s) => [s.id, s.supplierName]));
   const vehicleNumbers = new Map(vehicles.map((v) => [v.id, v.registrationNumber]));
   const relatedNumbers = new Map(related.map((r) => [r.id, r.entryNumber]));
+  const costs = withCost ? await batches.lineBatchCosts(tenantId, rows.map((r) => r.lineId)) : null;
 
   const data = rows.map((r) => {
     const quantity = roundQuantity(Number(r.quantity));
@@ -1364,6 +1466,8 @@ async function getTransactions({ tenantId, auth, query }) {
             rate: work ? null : quantity ? roundUnitCost(Math.abs(amount) / Math.abs(quantity)) : 0,
             amount: work ? null : amount,
             ...(r.entryType === 'scrap' ? { scrapValue: roundMoney(num(r.scrapValue)) } : {}),
+            // Which purchase batches this row moved, each at its own cost incl. GST.
+            batches: batches.linePieces(costs.get(Number(r.lineId)), r.entryType, { arrived }),
           }
         : {}),
     };

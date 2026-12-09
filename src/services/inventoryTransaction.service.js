@@ -55,7 +55,7 @@ function isTransactionNumberCollision(error) {
   );
 }
 
-async function alignBatchesWithBalance({ tenantId, key, quantityOnHand, averageCost, transaction }) {
+async function alignBatchesWithBalance({ tenantId, key, quantityOnHand, transaction }) {
   const batches = await StockBatch.findAll({
     where: { tenantId, ...key, remainingQuantity: { [Op.gt]: 0 } },
     order: [['receivedAt', 'ASC'], ['id', 'ASC']],
@@ -65,20 +65,12 @@ async function alignBatchesWithBalance({ tenantId, key, quantityOnHand, averageC
   const inBatches = roundQuantity(batches.reduce((sum, b) => sum + Number(b.remainingQuantity), 0));
   const gap = roundQuantity(quantityOnHand - inBatches);
 
+  // Stock always goes out of a batch at that batch's own purchase cost. Stock with no batch behind it would have no
+  // purchase cost to go out at, so it is never made up from an average: the posting is refused instead.
   if (gap > QUANTITY_EPSILON) {
-    await StockBatch.create(
-      {
-        tenantId,
-        ...key,
-        unitCost: averageCost,
-        receivedQuantity: gap,
-        remainingQuantity: gap,
-        receivedAt: batches[0]?.receivedAt ?? new Date(),
-        sourceType: 'OPENING_BALANCE',
-      },
-      { transaction }
+    throw AppError.conflict(
+      `${roundQuantity(gap)} of this item at this site is not in any purchase batch, so its purchase cost is not known. Ask the Admin to check the stock records.`
     );
-    return;
   }
 
   let excess = -gap;
@@ -116,7 +108,7 @@ class StockNotThereYet extends Error {
   }
 }
 
-async function consumeOldestBatches({ tenantId, key, quantity, fallbackUnitCost, transactionAt, transaction }) {
+async function consumeOldestBatches({ tenantId, key, quantity, transactionAt, transaction }) {
   const batches = await StockBatch.findAll({
     where: { tenantId, ...key, remainingQuantity: { [Op.gt]: 0 } },
     order: [['receivedAt', 'ASC'], ['id', 'ASC']],
@@ -144,8 +136,9 @@ async function consumeOldestBatches({ tenantId, key, quantity, fallbackUnitCost,
     left = roundQuantity(left - take);
   }
 
+  // Never valued at an average: every unit that goes out must come from a batch.
   if (left > QUANTITY_EPSILON) {
-    pieces.push({ batch: null, movementType: null, quantity: left, unitCost: fallbackUnitCost, receivedAt: new Date() });
+    throw AppError.conflict('Not enough stock in purchase batches at this site for this quantity.');
   }
 
   return pieces;
@@ -206,6 +199,8 @@ async function createIncomingBatches({ tenantId, key, specs, sourceType, transac
         remainingQuantity: quantity,
         receivedAt: spec.receivedAt,
         sourceType,
+        purchaseItemId: spec.purchaseItemId ?? null,
+        originBatchId: spec.originBatchId ?? null,
       },
       { transaction }
     );
@@ -279,12 +274,12 @@ async function postInventoryTransaction({
   }
 
   const key = { siteId, itemId };
-  await alignBatchesWithBalance({ tenantId, key, quantityOnHand: existingQuantity, averageCost: existingAverageCost, transaction });
+  await alignBatchesWithBalance({ tenantId, key, quantityOnHand: existingQuantity, transaction });
   let pieces;
 
   if (direction === 'OUT') {
     try {
-      pieces = await consumeOldestBatches({ tenantId, key, quantity, fallbackUnitCost: existingAverageCost, transactionAt, transaction });
+      pieces = await consumeOldestBatches({ tenantId, key, quantity, transactionAt, transaction });
     } catch (error) {
       if (!(error instanceof StockNotThereYet)) throw error;
       const item = await Item.findOne({ where: { tenantId, id: itemId }, attributes: ['itemName'], transaction });
@@ -407,11 +402,21 @@ async function costPiecesOf({ tenantId, transactionId, transaction }) {
     transaction,
   });
   const batches = movements.length
-    ? await StockBatch.findAll({ where: { tenantId, id: movements.map((m) => m.stockBatchId) }, attributes: ['id', 'receivedAt'], transaction })
+    ? await StockBatch.findAll({ where: { tenantId, id: movements.map((m) => m.stockBatchId) }, attributes: ['id', 'receivedAt', 'purchaseItemId', 'originBatchId'], transaction })
     : [];
-  const receivedAt = new Map(batches.map((b) => [b.id, b.receivedAt]));
+  const batchById = new Map(batches.map((b) => [b.id, b]));
 
-  const pieces = movements.map((m) => ({ quantity: Number(m.quantity), unitCost: Number(m.unitCost), receivedAt: receivedAt.get(m.stockBatchId) ?? posted.transactionAt }));
+  // Each piece keeps the purchase it was bought on, so the batch it makes at the other site still shows that purchase.
+  const pieces = movements.map((m) => {
+    const batch = batchById.get(m.stockBatchId);
+    return {
+      quantity: Number(m.quantity),
+      unitCost: Number(m.unitCost),
+      receivedAt: batch?.receivedAt ?? posted.transactionAt,
+      purchaseItemId: batch?.purchaseItemId ?? null,
+      originBatchId: batch ? (batch.originBatchId ?? batch.id) : null,
+    };
+  });
   // Anything not taken from a batch was valued at the site's average; it is whatever quantity and cost are left over.
   const quantityLeft = roundQuantity(Number(posted.quantity) - pieces.reduce((sum, p) => sum + p.quantity, 0));
   if (quantityLeft > QUANTITY_EPSILON) {

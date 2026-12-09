@@ -36,6 +36,7 @@ const MODULE_OF_TABLE = {
   batteries: 'Batteries',
   battery_events: 'Batteries',
   centring_entries: 'Centring Inventory',
+  centring_batch_moves: 'Centring Inventory',
   purchases: 'Inventory',
   inventory_transactions: 'Inventory',
   asset_issues: 'Inventory',
