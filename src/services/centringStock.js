@@ -151,42 +151,11 @@ async function incomingRows(tenantId, { siteIds = null } = {}, transaction) {
   return rows.map((r) => ({ siteId: Number(r.siteId), itemId: Number(r.itemId), quantity: roundQuantity(Number(r.quantity)), value: roundMoney(Number(r.value)) }));
 }
 
-// The rate each item last came into this site at (a purchase, a dispatch received, or stock found), for when the site
-// holds none of it now. An item that never came to this site has no entry: another site's rate is never used.
-async function lastRatesAt(tenantId, siteId, itemIds, transaction) {
-  if (itemIds.length === 0) return new Map();
-  const rows = await sequelize.query(
-    `SELECT x.item_id AS itemId, x.value AS amount, x.quantity AS quantity
-       FROM (${LEGS_SQL}) x
-      WHERE x.site_id = :siteId AND x.quantity > 0 AND x.item_id IN (:itemIds)
-      ORDER BY x.moved_at DESC, x.entry_id DESC, x.line_id DESC`,
-    { replacements: { tenantId, siteId, itemIds }, type: QueryTypes.SELECT, transaction }
-  );
-  const rates = new Map();
-  for (const r of rows) {
-    const itemId = Number(r.itemId);
-    if (!rates.has(itemId)) rates.set(itemId, roundUnitCost(Number(r.amount) / Number(r.quantity)));
-  }
-  return rates;
-}
-
-// The weighted average rate of what a site holds.
+// The weighted average rate of what a site holds — for showing a stock balance only. Nothing that leaves a site is
+// valued at it: material always leaves batch by batch, at each purchase batch's own cost (centringBatches.js).
 function averageRate(holding) {
   if (!holding || holding.quantity <= 0) return 0;
   return roundUnitCost(Math.max(holding.value, 0) / holding.quantity);
-}
-
-// The part of a holding's value this quantity carries, worked from the exact value so the parts add up to the whole.
-function shareOfValue(quantity, holding) {
-  if (!holding || holding.quantity <= 0) return 0;
-  return roundMoney((Math.max(holding.value, 0) * quantity) / holding.quantity);
-}
-
-// What taking this quantity away from a site's holding is worth. The last of it takes whatever value is left.
-function valueOut(quantity, holding) {
-  if (!holding || holding.quantity <= 0) return 0;
-  if (roundQuantity(holding.quantity - quantity) <= 0) return roundMoney(Math.max(holding.value, 0));
-  return shareOfValue(quantity, holding);
 }
 
 module.exports = {
@@ -202,8 +171,5 @@ module.exports = {
   holdingsAt,
   stockAt,
   incomingRows,
-  lastRatesAt,
   averageRate,
-  shareOfValue,
-  valueOut,
 };

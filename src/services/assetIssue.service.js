@@ -27,6 +27,7 @@ const { recordCreate } = require("./audit.service");
 const { scopeToSite, assertSiteAllowed } = require("./siteAccess");
 const { resolveAsset, ASSET_TYPES } = require("./asset.service");
 const { postInventoryTransaction } = require("./inventoryTransaction.service");
+const { attachBatchCost } = require("./stockBatch.service");
 
 const repo = createTenantScopedRepository(AssetIssue);
 
@@ -230,6 +231,8 @@ async function listAssetIssues({ tenantId, auth, query }) {
     ),
   );
 
+  await attachBatchCost(tenantId, data.flatMap((issue) => issue.items));
+
   return buildListResponse(data, { page, limit, total: count });
 }
 
@@ -238,7 +241,10 @@ async function getAssetIssue({ tenantId, auth, id }) {
   if (!issue) throw AppError.notFound("Asset issue not found");
   assertSiteAllowed(auth, issue.siteId, "Asset issue not found");
   const assets = await loadAssetDetails(tenantId, [issue], auth);
-  return withAsset(toPublic(issue), assets);
+  const json = toPublic(issue);
+  // Each item, and each return of it, with the purchase batches its stock came from (or went back into).
+  await attachBatchCost(tenantId, [...(json.items ?? []), ...(json.reversals ?? []).flatMap((r) => r.items)]);
+  return withAsset(json, assets);
 }
 
 async function createAssetIssue({ tenantId, auth, actingUserId, payload }) {

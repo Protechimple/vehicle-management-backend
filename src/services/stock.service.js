@@ -5,7 +5,7 @@ const { parseListQuery, parseEnumFilter } = require('../utils/queryOptions');
 const { requireIdFilter } = require('../utils/validation');
 const { buildListResponse } = require('../utils/listResponse');
 const { scopeToSite, siteFilterIds, siteCondition } = require('./siteAccess');
-const { costSummaryForBalances, keyOf } = require('./stockBatch.service');
+const { costSummaryForBalances, keyOf, batchCostLines } = require('./stockBatch.service');
 const { ledgerValues } = require('./inventoryTransaction.service');
 const { assetKey, loadAssetDetails } = require('./assetDetails.service');
 const { assetRefsMatchingNumber } = require('./assetIdentifier.service');
@@ -157,10 +157,12 @@ async function listInventoryTransactions({ tenantId, auth, query }) {
   });
 
   const issues = await issuesBehindTransactions(tenantId, rows);
-  const assets = await loadAssetDetails(tenantId, [...issues.values()], auth);
+  const [assets, batches] = await Promise.all([loadAssetDetails(tenantId, [...issues.values()], auth), batchCostLines(tenantId, rows.map((r) => r.id))]);
 
   const data = rows.map((row) => {
     const json = toPublicTransaction(row);
+    // Which purchase batches this movement took stock from (or put it into), each at its own purchase cost.
+    json.batches = batches.get(Number(row.id)) ?? [];
     const issue = issues.get(`${row.referenceType}:${row.referenceId}`);
     if (issue) {
       json.assetIssueId = issue.id;

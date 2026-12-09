@@ -17,7 +17,7 @@ const { nextSequentialCode } = require('./codeGenerator');
 const { recordCreate } = require('./audit.service');
 const { scopeToSite, assertSiteAllowed, ownSiteFor } = require('./siteAccess');
 const { postInventoryTransaction, postingTime } = require('./inventoryTransaction.service');
-const { siteRate } = require('./stockBatch.service');
+const { siteRate, attachBatchCost } = require('./stockBatch.service');
 const { requireBusinessDate } = require('./fuelCommon');
 
 const repo = createTenantScopedRepository(StockAdjustment);
@@ -110,7 +110,9 @@ async function getStockAdjustment({ tenantId, auth, id }) {
   });
   if (!adjustment) throw AppError.notFound('Stock adjustment not found');
   assertSiteAllowed(auth, adjustment.siteId, 'Stock adjustment not found');
-  return toPublic(adjustment);
+  const json = toPublic(adjustment);
+  await attachBatchCost(tenantId, json.items ?? []);
+  return json;
 }
 
 // A stock count sets each item's stock at a site to what was counted. The system quantity it is compared with is read
@@ -167,7 +169,7 @@ async function createStockAdjustment({ tenantId, auth, actingUserId, payload }) 
       if (adjustmentQuantity > 0) {
         const rate = (await siteRate({ tenantId, siteId, itemId: line.itemId, transaction })) ?? line.unitCost;
         if (rate == null) {
-          throw AppError.badRequest(`${item.itemName} has never been at this site, so it has no rate here. Enter its rate on the count.`);
+          throw AppError.badRequest(`No purchased stock of ${item.itemName} has come to this site, so it has no purchase rate here. Enter its rate on the count.`);
         }
         unitCost = rate;
       }

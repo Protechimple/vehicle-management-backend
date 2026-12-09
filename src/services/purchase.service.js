@@ -376,6 +376,8 @@ async function receivePurchase({ tenantId, auth, actingUserId, id, payload }) {
         direction: 'IN',
         quantity,
         unitCost: line.unitPriceInclTax,
+        // The batch remembers this purchase line, so wherever its stock goes its purchase rate and GST can be shown.
+        incomingBatches: [{ quantity, unitCost: line.unitPriceInclTax, receivedAt: transactionAt, purchaseItemId: line.id }],
         referenceType: 'PURCHASE_ITEM',
         referenceId: line.id,
         transactionAt,

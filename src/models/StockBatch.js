@@ -12,6 +12,7 @@ class StockBatch extends Model {
       remainingQuantity: Number(this.remainingQuantity),
       receivedAt: this.receivedAt,
       sourceType: this.sourceType,
+      purchaseItemId: this.purchaseItemId ?? null,
     };
   }
 }
@@ -63,6 +64,18 @@ StockBatch.init(
       type: DataTypes.BIGINT.UNSIGNED,
       allowNull: true,
       references: { model: 'inventory_transactions', key: 'id' },
+    },
+    // The purchase line this stock was bought on — kept when the stock is transferred to another site.
+    purchaseItemId: {
+      type: DataTypes.INTEGER.UNSIGNED,
+      allowNull: true,
+      references: { model: 'purchase_items', key: 'id' },
+    },
+    // For a batch a transfer made at another site: the first batch this stock was in.
+    originBatchId: {
+      type: DataTypes.INTEGER.UNSIGNED,
+      allowNull: true,
+      references: { model: 'stock_batches', key: 'id' },
     },
   },
   {
