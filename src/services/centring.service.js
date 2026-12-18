@@ -85,10 +85,17 @@ const itemInclude = [
   { model: CentringSubCategory, as: 'subCategory', attributes: ['id', 'subCategoryName'] },
 ];
 
+// With `asOf` (YYYY-MM-DD) the stock as it stood at the end of that day (what a stock count dated then is compared
+// with): what was held, in the store and with the workers. Material on its way and the batches held are then not given.
 async function getStock({ tenantId, auth, query }) {
   const siteIds = siteFilter(auth, query.siteId);
   const withCost = seesCost(auth);
-  const [held, incoming, work] = await Promise.all([stockRows(tenantId, { siteIds }), incomingRows(tenantId, { siteIds }), workRows(tenantId, { siteIds })]);
+  const asOf = optionalDateFilter(query.asOf, 'As of date') ?? null;
+  const [held, incoming, work] = await Promise.all([
+    stockRows(tenantId, { siteIds, dateTo: asOf }),
+    asOf ? [] : incomingRows(tenantId, { siteIds }),
+    workRows(tenantId, { siteIds, dateTo: asOf }),
+  ]);
 
   // One record per site and item, holding what is there (in the store and with the workers) and what is coming.
   const bySiteItem = new Map();
@@ -112,7 +119,7 @@ async function getStock({ tenantId, auth, query }) {
   const [items, names, heldBatches] = await Promise.all([
     CentringItem.findAll({ where: itemWhere, include: itemInclude, order: [['itemName', 'ASC']] }),
     siteNamesById(tenantId, rows.map((r) => r.siteId)),
-    withCost ? batches.siteBatchHoldings(tenantId, siteIds) : new Map(),
+    withCost && !asOf ? batches.siteBatchHoldings(tenantId, siteIds) : new Map(),
   ]);
 
   const byItem = new Map();
@@ -130,7 +137,7 @@ async function getStock({ tenantId, auth, query }) {
           available: roundQuantity(r.quantity - r.withWorkers),
           incoming: r.incoming,
           // The batches held, each at its own purchase cost — what the value is made of.
-          ...(withCost ? { averageRate: averageRate(r), value: r.value, batches: heldBatches.get(`${r.siteId}:${r.itemId}`) ?? [] } : {}),
+          ...(withCost ? { averageRate: averageRate(r), value: r.value, ...(asOf ? {} : { batches: heldBatches.get(`${r.siteId}:${r.itemId}`) ?? [] }) } : {}),
         }))
         .sort((a, b) => a.siteName.localeCompare(b.siteName));
       const quantity = roundQuantity(sites.reduce((sum, s) => sum + s.quantity, 0));
@@ -271,6 +278,15 @@ async function readEntry(tenantId, auth, payload) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Saving an entry
 
+// Every change to centring stock runs in one of these. Its items are locked (lockItems) so that changes to the same item
+// take turns, and READ COMMITTED makes every read after the lock see what the change before it saved. Under MySQL's
+// default (REPEATABLE READ) a transaction keeps reading the data as it was at its first read, which may come before
+// the lock: two changes saved at the same moment would then both see the old stock, and both could take the same
+// material (stock below zero). `SET TRANSACTION` applies to this transaction only, not to the pooled connection.
+function stockTransaction(work) {
+  return sequelize.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED }, work);
+}
+
 // Items are locked in id order: every stock change of an item, at any site, takes its turn.
 async function lockItems(tenantId, itemIds, transaction) {
   const ids = [...new Set(itemIds)].sort((a, b) => a - b);
@@ -336,15 +352,15 @@ async function valueLines(tenantId, entry, itemsById, siteNames, transaction, fo
     return { ...l, unitPrice: roundUnitCost(amount / l.quantity), taxPercent: 0, amount, pieces };
   };
   const itemIds = entry.lines.map((l) => l.itemId);
-  const held = await holdingsWithStoreAt(tenantId, source, itemIds, transaction);
-  const holdingOf = (itemId) => held.get(itemId) ?? { quantity: 0, value: 0, store: 0 };
 
   // A count sets the store to what was counted (material with the workers is not counted): the difference is added or
-  // taken away.
+  // taken away. It is compared with the store as it stood on the count's date (everything up to the end of that day),
+  // not with today's store: a count dated in the past corrects that day, and what happened after it still follows.
   if (entry.counted) {
+    const thatDay = await holdingsWithStoreAt(tenantId, source, itemIds, transaction, { dateTo: entry.entryDate });
     const lines = entry.lines
       .map((l) => {
-        const difference = roundQuantity(l.quantity - holdingOf(l.itemId).store);
+        const difference = roundQuantity(l.quantity - (thatDay.get(l.itemId)?.store ?? 0));
         return { itemId: l.itemId, direction: difference < 0 ? 'out' : 'in', quantity: Math.abs(difference), enteredRate: l.unitPrice };
       })
       .filter((l) => l.quantity > 0);
@@ -356,8 +372,9 @@ async function valueLines(tenantId, entry, itemsById, siteNames, transaction, fo
         valued.push(priced(l, await pick(l.itemId, l.quantity)));
         continue;
       }
-      // Found on the count: a new batch, at the rate of this site's last purchase batch (never an average).
-      let rate = await batches.lastPurchaseRate(tenantId, { siteId: source, itemId: l.itemId }, transaction);
+      // Found on the count: a new batch, at the rate of this site's last purchase batch up to the count's date (never an
+      // average, and never a purchase that came after the count).
+      let rate = await batches.lastPurchaseRate(tenantId, { siteId: source, itemId: l.itemId, date: entry.entryDate }, transaction);
       if (rate == null) rate = enteredRate;
       if (rate == null) {
         const item = itemsById.get(l.itemId);
@@ -369,6 +386,7 @@ async function valueLines(tenantId, entry, itemsById, siteNames, transaction, fo
     return valued;
   }
 
+  const held = await holdingsWithStoreAt(tenantId, source, itemIds, transaction);
   assertEnough(entry.lines, new Map([...held].map(([itemId, h]) => [itemId, h.store])), itemsById, place);
   // An issue moves material from the store to the workers: the site keeps it (its value does not change), but the
   // batches it handed over, and what they cost, are kept with it.
@@ -383,7 +401,7 @@ async function valueLines(tenantId, entry, itemsById, siteNames, transaction, fo
 async function createEntry({ tenantId, auth, actingUserId, payload }) {
   const entry = await readEntry(tenantId, auth, payload);
 
-  const id = await sequelize.transaction(async (transaction) => {
+  const id = await stockTransaction(async (transaction) => {
     const siteNames = await assertSitesActive(tenantId, [entry.from, entry.to], transaction);
     const itemsById = await lockItems(tenantId, entry.lines.map((l) => l.itemId), transaction);
     for (const line of entry.lines) {
@@ -535,7 +553,7 @@ async function returnIssue({ tenantId, auth, actingUserId, id, payload }) {
   }
   if (given.size === 0) throw AppError.badRequest('Enter what came back for at least one item');
 
-  const returnId = await sequelize.transaction(async (transaction) => {
+  const returnId = await stockTransaction(async (transaction) => {
     const issueLines = await CentringEntryLine.findAll({ where: { tenantId, entryId: found.id }, transaction });
     const itemsById = await lockItems(tenantId, issueLines.map((l) => l.itemId), transaction);
     // Under the row lock, so two returns against the same issue cannot both take what is left.
@@ -626,7 +644,7 @@ async function receiveDispatch({ tenantId, auth, actingUserId, id, payload }) {
     });
   }
 
-  await sequelize.transaction(async (transaction) => {
+  await stockTransaction(async (transaction) => {
     const lines = await CentringEntryLine.findAll({ where: { tenantId, entryId: found.id }, order: [['id', 'ASC']], transaction });
     const itemsById = await lockItems(tenantId, lines.map((l) => l.itemId), transaction);
     // Checked under the row lock, so the same dispatch received or cancelled twice at once can only happen once.
@@ -682,7 +700,7 @@ async function cancelDispatch({ tenantId, auth, actingUserId, id }) {
   if (!found || found.status !== 'active' || found.entryType !== 'dispatch' || !canSeeEntry(auth, found)) throw AppError.notFound('Dispatch not found');
   if (!canSeeSite(auth, found.fromSiteId)) throw AppError.forbidden('Only the sending site can cancel this dispatch');
 
-  await sequelize.transaction(async (transaction) => {
+  await stockTransaction(async (transaction) => {
     const lines = await CentringEntryLine.findAll({ where: { tenantId, entryId: found.id }, transaction });
     await lockItems(tenantId, lines.map((l) => l.itemId), transaction);
     const entry = await CentringEntry.findOne({ where: { tenantId, id }, transaction, lock: Transaction.LOCK.UPDATE });
@@ -798,7 +816,8 @@ async function missingRows(tenantId, auth, { siteIds, open = true, dateFrom, dat
       foundQuantity: roundQuantity(num(r.foundQuantity)),
       missingQuantity: missing.quantity,
       shortageNote: r.shortageNote,
-      ...(withCost ? { rate: roundUnitCost(num(r.amount) / num(r.sent)), missingValue: missing.value } : {}),
+      // At the batches' own rates: what was sent less what arrived (short), less what was found since (missing).
+      ...(withCost ? { shortValue: roundMoney(Math.max(num(r.amount) - num(r.receivedAmount), 0)), missingValue: missing.value } : {}),
     };
   });
   return { rows, total: Number(counts.total), totals };
@@ -827,7 +846,7 @@ async function markFound({ tenantId, auth, actingUserId, id, payload }) {
   const entryDate = requireBusinessDate(payload.entryDate, 'Date');
   const remarks = optionalText(payload.remarks, 'Remarks', { max: 1000 });
 
-  const savedId = await sequelize.transaction(async (transaction) => {
+  const savedId = await stockTransaction(async (transaction) => {
     const itemsById = await lockItems(tenantId, [itemId], transaction);
     const entry = await CentringEntry.findOne({ where: { tenantId, id }, transaction, lock: Transaction.LOCK.UPDATE });
     if (entry.status !== 'active') throw AppError.notFound('Dispatch not found');
@@ -1118,7 +1137,7 @@ async function deleteEntry({ tenantId, auth, actingUserId, id, confirmation }) {
   const found = await CentringEntry.findOne({ where: { tenantId, id } });
   if (!found || !canSeeEntry(auth, found)) throw AppError.notFound('Centring entry not found');
 
-  await sequelize.transaction(async (transaction) => {
+  await stockTransaction(async (transaction) => {
     const lines = await CentringEntryLine.findAll({ where: { tenantId, entryId: found.id }, transaction });
     const itemsById = await lockItems(tenantId, lines.map((l) => l.itemId), transaction);
     const entry = await CentringEntry.findOne({ where: { tenantId, id }, transaction, lock: Transaction.LOCK.UPDATE });
@@ -1287,7 +1306,7 @@ async function getReports({ tenantId, auth, query }) {
   // Missing in the period: everything that did not arrive on dispatches received in it, at its value when sent.
   const missingTotals = {
     lines: missing.rows.length,
-    shortValue: roundMoney(missing.rows.reduce((sum, r) => sum + (r.rate * r.shortQuantity), 0)),
+    shortValue: roundMoney(missing.rows.reduce((sum, r) => sum + (r.shortValue ?? 0), 0)),
     stillMissingValue: roundMoney(missing.rows.reduce((sum, r) => sum + r.missingValue, 0)),
   };
 

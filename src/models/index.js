@@ -56,6 +56,12 @@ const CentringItem = require('./CentringItem');
 const CentringUnit = require('./CentringUnit');
 const CentringEntry = require('./CentringEntry');
 const CentringEntryLine = require('./CentringEntryLine');
+const Driver = require('./Driver');
+const DriverAssignment = require('./DriverAssignment');
+const DriverAttendance = require('./DriverAttendance');
+const DriverAdvance = require('./DriverAdvance');
+const DriverSalaryPayment = require('./DriverSalaryPayment');
+const DriverAdvanceRecovery = require('./DriverAdvanceRecovery');
 const UserSite = require('./UserSite');
 const RolePermission = require('./RolePermission');
 const UserPermission = require('./UserPermission');
@@ -368,6 +374,12 @@ module.exports = {
   CentringUnit,
   CentringEntry,
   CentringEntryLine,
+  Driver,
+  DriverAssignment,
+  DriverAttendance,
+  DriverAdvance,
+  DriverSalaryPayment,
+  DriverAdvanceRecovery,
   UserSite,
   RolePermission,
   UserPermission,

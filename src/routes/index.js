@@ -30,6 +30,7 @@ const adblueRoutes = require('./adblue.routes');
 const tyreRoutes = require('./tyre.routes');
 const batteryRoutes = require('./battery.routes');
 const centringRoutes = require('./centring.routes');
+const driverRoutes = require('./driver.routes');
 const maintenanceRoutes = require('./maintenance.routes');
 const dashboardRoutes = require('./dashboard.routes');
 const brandingRoutes = require('./branding.routes');
@@ -87,6 +88,8 @@ router.use('/tyres', tyreRoutes);
 router.use('/batteries', batteryRoutes);
 
 router.use('/centring', centringRoutes);
+
+router.use('/drivers', driverRoutes);
 
 router.use('/maintenance', maintenanceRoutes);
 

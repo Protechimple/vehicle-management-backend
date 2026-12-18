@@ -21,6 +21,7 @@ const {
 } = require('./siteAccess');
 const { assertSiteAssignable } = require('./site.service');
 const { recordSiteAssignment } = require('./siteAssignment.service');
+const { assertNoDriverOnAsset, moveDriverWithAsset } = require('./driverAssetSync');
 const {
   assertChassisNumberAvailable,
   assertRcplAvailable,
@@ -317,6 +318,11 @@ async function updateMachine({ tenantId, auth, actingUserId, id, payload }) {
       transaction,
     });
 
+    // A driver on this machine moves to its new site with it.
+    if (previousSiteId !== nextSiteId) {
+      await moveDriverWithAsset({ tenantId, assetType: 'MACHINERY', assetId: current.assetId, siteId: nextSiteId, actingUserId, transaction });
+    }
+
     await saveComplianceDocuments({
       tenantId,
       assetType: 'MACHINERY',
@@ -338,7 +344,10 @@ async function deleteMachine({ tenantId, auth, actingUserId, id, confirmation })
   const archived = await archiveEntity({
     model: Machinery,
     entityType: 'Machinery',
-    dependencyCheck: (record) => assertSiteAllowed(auth, record.currentSiteId, 'Machinery not found'),
+    dependencyCheck: async (record, { transaction }) => {
+      assertSiteAllowed(auth, record.currentSiteId, 'Machinery not found');
+      await assertNoDriverOnAsset({ tenantId, assetType: 'MACHINERY', assetId: record.assetId, transaction });
+    },
     tenantId,
     id,
     confirmation,
