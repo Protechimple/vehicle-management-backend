@@ -22,6 +22,7 @@ const {
 const storage = require('./storage.service');
 const { assertSiteAssignable } = require('./site.service');
 const { recordSiteAssignment } = require('./siteAssignment.service');
+const { assertNoDriverOnAsset, moveDriverWithAsset } = require('./driverAssetSync');
 const {
   assertChassisNumberAvailable,
   assertRegistrationNumberAvailable,
@@ -504,6 +505,11 @@ async function updateVehicle({ tenantId, auth, actingUserId, id, payload }) {
       transaction,
     });
 
+    // A driver on this vehicle moves to its new site with it.
+    if (previousSiteId !== nextSiteId) {
+      await moveDriverWithAsset({ tenantId, assetType: 'VEHICLE', assetId: current.assetId, siteId: nextSiteId, actingUserId, transaction });
+    }
+
     await saveComplianceDocuments({
       tenantId,
       assetType: 'VEHICLE',
@@ -523,7 +529,10 @@ async function deleteVehicle({ tenantId, auth, actingUserId, id, confirmation })
   const archived = await archiveEntity({
     model: Vehicle,
     entityType: 'Vehicle',
-    dependencyCheck: (record) => assertSiteAllowed(auth, record.currentSiteId, 'Vehicle not found'),
+    dependencyCheck: async (record, { transaction }) => {
+      assertSiteAllowed(auth, record.currentSiteId, 'Vehicle not found');
+      await assertNoDriverOnAsset({ tenantId, assetType: 'VEHICLE', assetId: record.assetId, transaction });
+    },
     tenantId,
     id,
     confirmation,

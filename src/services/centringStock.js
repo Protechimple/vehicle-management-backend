@@ -105,23 +105,29 @@ const WORK_SQL = `
     FROM centring_entries e JOIN centring_entry_lines l ON l.entry_id = e.id
    WHERE e.tenant_id = :tenantId AND e.status = 'active' AND e.entry_type IN ('issue', 'return')`;
 
-// One row per site and item with material with the workers: { siteId, itemId, quantity }.
-async function workRows(tenantId, { siteIds = null, itemIds = null } = {}, transaction) {
+// One row per site and item with material with the workers: { siteId, itemId, quantity }. With `dateTo` (YYYY-MM-DD)
+// only issues and returns dated on or before it count.
+async function workRows(tenantId, { siteIds = null, itemIds = null, dateTo = null } = {}, transaction) {
   if (itemIds && itemIds.length === 0) return [];
   if (siteIds && siteIds.length === 0) return [];
   const rows = await sequelize.query(
     `SELECT x.site_id AS siteId, x.item_id AS itemId, -SUM(x.quantity) AS quantity
        FROM (${WORK_SQL}) x
-      WHERE 1 = 1${siteIds ? ' AND x.site_id IN (:siteIds)' : ''}${itemIds ? ' AND x.item_id IN (:itemIds)' : ''}
+      WHERE 1 = 1${siteIds ? ' AND x.site_id IN (:siteIds)' : ''}${itemIds ? ' AND x.item_id IN (:itemIds)' : ''}${dateTo ? ' AND x.move_date <= :dateTo' : ''}
       GROUP BY x.site_id, x.item_id`,
-    { replacements: { tenantId, siteIds, itemIds }, type: QueryTypes.SELECT, transaction }
+    { replacements: { tenantId, siteIds, itemIds, dateTo }, type: QueryTypes.SELECT, transaction }
   );
   return rows.map((r) => ({ siteId: Number(r.siteId), itemId: Number(r.itemId), quantity: roundQuantity(Number(r.quantity)) })).filter((r) => r.quantity !== 0);
 }
 
-// What one site holds of these items, with how much of it is in the store: itemId -> { quantity, value, store }.
-async function holdingsWithStoreAt(tenantId, siteId, itemIds, transaction) {
-  const [held, work] = await Promise.all([holdingsAt(tenantId, siteId, itemIds, transaction), workRows(tenantId, { siteIds: [siteId], itemIds }, transaction)]);
+// What one site holds of these items, with how much of it is in the store: itemId -> { quantity, value, store }. With
+// `dateTo` (YYYY-MM-DD), as it stood at the end of that day; without it, as it stands now.
+async function holdingsWithStoreAt(tenantId, siteId, itemIds, transaction, { dateTo = null } = {}) {
+  const [rows, work] = await Promise.all([
+    stockRows(tenantId, { siteIds: [siteId], itemIds, dateTo }, transaction),
+    workRows(tenantId, { siteIds: [siteId], itemIds, dateTo }, transaction),
+  ]);
+  const held = new Map(rows.map((r) => [r.itemId, { quantity: r.quantity, value: r.value }]));
   const working = new Map(work.map((r) => [r.itemId, r.quantity]));
   const result = new Map();
   for (const itemId of new Set([...held.keys(), ...working.keys()])) {

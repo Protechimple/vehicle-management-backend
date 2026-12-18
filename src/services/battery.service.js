@@ -648,7 +648,8 @@ async function batteryWhere(tenantId, auth, query) {
 async function listBatteries({ tenantId, auth, query }) {
   const { page, limit, offset, order } = parseListQuery(query, {
     sortableFields: ['batteryCode', 'purchaseDate', 'purchaseCost', 'createdAt', 'fittedAt'],
-    defaultSort: 'batteryCode:desc',
+    // Newest entry first (ties from one batch fall back to id DESC below).
+    defaultSort: 'createdAt:desc',
   });
   const where = await batteryWhere(tenantId, auth, query);
   const [{ rows, count }, totals] = await Promise.all([

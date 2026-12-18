@@ -38,6 +38,7 @@ const ASSET_LOOKUP = [
   ['BATTERY', 'READ'],
   ['ASSET_ISSUE', 'READ'],
   ['COMPLIANCE', 'READ'],
+  ['DRIVER', 'ASSIGN'],
 ];
 
 const authenticated = [authenticate];

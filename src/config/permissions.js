@@ -64,6 +64,18 @@ const PERMISSIONS = Object.freeze({
     VIEW_COST: [ROLES.ADMIN, ROLES.SITE_MANAGER],
   }),
   COMPLIANCE: standardModule,
+  // Driver Management. Site staff keep the driver list of their own sites, put drivers on vehicles and machines and
+  // mark daily attendance. Salary rates, advances and salary payments are for the Admin and Site Managers. Deleting
+  // anything is the Admin's.
+  DRIVER: Object.freeze({
+    READ: SITE_STAFF,
+    CREATE: SITE_STAFF,
+    UPDATE: SITE_STAFF,
+    DELETE: ADMIN_ONLY,
+    ASSIGN: SITE_STAFF,
+    ATTENDANCE: SITE_STAFF,
+    SALARY: [ROLES.ADMIN, ROLES.SITE_MANAGER],
+  }),
 
   SITE: Object.freeze({
     ...standardModule,
@@ -157,6 +169,9 @@ const ACTION_LABELS = Object.freeze({
   ISSUE: 'Issue',
   ADJUST: 'Adjust',
   VIEW_COST: 'See costs',
+  ASSIGN: 'Assign to assets',
+  ATTENDANCE: 'Mark attendance',
+  SALARY: 'Salary & advances',
 });
 
 // What the Admin's access screen shows, grouped as the sidebar groups it. Anything not listed here keeps its built-in
@@ -202,6 +217,7 @@ const ACCESS_MODULES = Object.freeze([
   { key: 'tyres', label: 'Tyres', resources: [{ resource: 'TYRE', label: 'Tyres' }] },
   { key: 'batteries', label: 'Batteries', resources: [{ resource: 'BATTERY', label: 'Batteries' }] },
   { key: 'centring', label: 'Centring Inventory', resources: [{ resource: 'CENTRING', label: 'Centring inventory' }] },
+  { key: 'drivers', label: 'Driver Management', resources: [{ resource: 'DRIVER', label: 'Drivers' }] },
   { key: 'reports', label: 'Reports', resources: [{ resource: 'REPORTS', label: 'Reports' }] },
 ]);
 

@@ -181,8 +181,8 @@ async function dispatchLineBatches(tenantId, { dispatchId, lineId, itemId }, tra
 }
 
 // The rate of the last purchase batch that came to a site's store (bought there, or arrived by dispatch). Null when no
-// purchased batch of the item ever came to this site.
-async function lastPurchaseRate(tenantId, { siteId, itemId }, transaction) {
+// purchased batch of the item ever came to this site. With `date` (YYYY-MM-DD), only batches that came on or before it.
+async function lastPurchaseRate(tenantId, { siteId, itemId, date = null }, transaction) {
   const [row] = await sequelize.query(
     `SELECT b.unit_cost AS unitCost
        FROM (${ACTIVE_MOVES_SQL}) x
@@ -190,9 +190,10 @@ async function lastPurchaseRate(tenantId, { siteId, itemId }, transaction) {
        JOIN centring_entries e ON e.id = x.entry_id
       WHERE x.site_id = :siteId AND x.item_id = :itemId AND x.place = 'store' AND x.leg = 0 AND x.quantity > 0
         AND b.kind = 'purchase' AND e.entry_type IN ('purchase', 'dispatch', 'adjustment') AND (e.entry_type <> 'adjustment' OR e.reason = 'Found')
+        ${date ? 'AND x.move_date <= :date' : ''}
       ORDER BY x.move_date DESC, x.id DESC
       LIMIT 1`,
-    { replacements: { tenantId, siteId, itemId }, type: QueryTypes.SELECT, transaction }
+    { replacements: { tenantId, siteId, itemId, date }, type: QueryTypes.SELECT, transaction }
   );
   return row ? Number(row.unitCost) : null;
 }
