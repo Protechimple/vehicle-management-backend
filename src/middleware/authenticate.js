@@ -62,7 +62,7 @@ async function authenticate(req, _res, next) {
   }
 
   // Worked out on every request, so a change the Admin makes to someone's sites or access applies at once.
-  const { siteIds, permissions } = await loadAccess(user);
+  const { siteIds, permissions, disabledFeatures } = await loadAccess(user);
 
   req.auth = {
     userId: user.id,
@@ -72,6 +72,8 @@ async function authenticate(req, _res, next) {
     siteId: siteIds && siteIds.length === 1 ? siteIds[0] : null,
     siteIds,
     permissions,
+    // Modules the Super Admin has switched off for this organization. Their permissions are already gone from the set above.
+    disabledFeatures,
     managerId: user.managerId ?? null,
     email: user.email,
     name: user.name,

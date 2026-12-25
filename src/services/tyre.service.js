@@ -13,6 +13,7 @@ const { assetRefsMatchingNumber } = require('./assetIdentifier.service');
 const { nextSequentialCode } = require('./codeGenerator');
 const { requireBusinessDate, roundMoney, siteNamesById } = require('./fuelCommon');
 const { meterTypeFor, assetsByKey, assetSummary, formatReading, meterUnit, tyreTypeSummary, readTime, isBefore, formatWhen } = require('./tyreCommon');
+const { isAssetTypeEnabled } = require('../config/features');
 
 const repo = createTenantScopedRepository(Tyre);
 const eventRepo = createTenantScopedRepository(TyreEvent);
@@ -384,7 +385,9 @@ async function listAssetSetups({ tenantId, auth, query }) {
   const assets = await assetsByKey(tenantId, [...rows.values()]);
   const visible = [...rows.values()]
     .map((r) => ({ ...r, record: assets.get(r.key) }))
-    .filter((r) => r.record && (!siteIds || includesSite(siteIds, r.record.currentSiteId)));
+    .filter((r) => r.record && (!siteIds || includesSite(siteIds, r.record.currentSiteId)))
+    // Vehicles or machinery switched off for the organization are left out.
+    .filter((r) => isAssetTypeEnabled(auth?.disabledFeatures, r.assetType));
   // The last real change of each layout's axles, from the audit log (saving the same axles again isn't logged).
   const layoutIds = visible.filter((r) => r.layout).map((r) => String(r.layout.id));
   const changes = layoutIds.length

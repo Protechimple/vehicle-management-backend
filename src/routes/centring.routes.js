@@ -1,6 +1,6 @@
 const express = require('express');
 const centring = require('../controllers/centring.controller');
-const { authenticated, requirePermission, requireAnyPermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireAnyPermission, requireFeature } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 
 const READ = requirePermission('CENTRING', 'READ');
@@ -35,7 +35,7 @@ entries.post('/:id/return', requirePermission('CENTRING', 'RETURN'), centring.re
 entries.delete('/:id', requirePermission('CENTRING', 'DELETE'), centring.deleteEntry);
 
 const router = express.Router();
-router.use(authenticated);
+router.use(authenticated, requireFeature('centring'));
 router.get('/options', READ, centring.options);
 router.get('/sites', READ, centring.sites);
 router.get('/stock', READ, centring.stock);

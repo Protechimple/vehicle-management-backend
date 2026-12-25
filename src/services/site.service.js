@@ -10,6 +10,7 @@ const { restoreEntity } = require('./archive.service');
 const { recordAudit, recordCreate, recordUpdate, snapshot } = require('./audit.service');
 const { findSiteDependencies, describeDependencies } = require('./siteDependencies');
 const { scopeToSite, assertSiteAllowed } = require('./siteAccess');
+const { isAssetTypeEnabled } = require('../config/features');
 
 const repo = createTenantScopedRepository(Site);
 
@@ -99,9 +100,10 @@ async function listAssetsAtSite({ tenantId, auth, siteId }) {
   if (!site) throw AppError.notFound('Site not found');
   assertSiteAllowed(auth, site.id, 'Site not found');
 
+  // Vehicles or machinery switched off for the organization are left out.
   const [vehicles, machinery] = await Promise.all([
-    Vehicle.findAll({ where: { tenantId, currentSiteId: siteId, status: 'active' } }),
-    Machinery.findAll({ where: { tenantId, currentSiteId: siteId, status: 'active' } }),
+    isAssetTypeEnabled(auth?.disabledFeatures, 'VEHICLE') ? Vehicle.findAll({ where: { tenantId, currentSiteId: siteId, status: 'active' } }) : [],
+    isAssetTypeEnabled(auth?.disabledFeatures, 'MACHINERY') ? Machinery.findAll({ where: { tenantId, currentSiteId: siteId, status: 'active' } }) : [],
   ]);
 
   return [

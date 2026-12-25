@@ -6,6 +6,7 @@ const { optionalText, requireDateOnly } = require('../utils/validation');
 const { parseListQuery, parseEnumFilter, containsPattern } = require('../utils/queryOptions');
 const { buildListResponse } = require('../utils/listResponse');
 const { resolveAsset, ASSET_TYPES } = require('./asset.service');
+const { enabledAssetTypes } = require('../config/features');
 const { recordCreate, recordUpdate } = require('./audit.service');
 const { siteFilterIds } = require('./siteAccess');
 const { toDateOnly } = require('./fuelCommon');
@@ -227,6 +228,13 @@ function buildScope({ tenantId, auth, query }) {
   if (assetType) {
     conditions.push('cd.asset_type = :assetType');
     replacements.assetType = assetType;
+  }
+
+  // Documents of vehicles or machinery switched off for the organization are left out.
+  const enabledTypes = enabledAssetTypes(auth?.disabledFeatures);
+  if (enabledTypes.length < ComplianceDocument.ASSET_TYPES.length) {
+    conditions.push(enabledTypes.length ? 'cd.asset_type IN (:enabledAssetTypes)' : '1 = 0');
+    replacements.enabledAssetTypes = enabledTypes;
   }
 
   if (query.assetId) {

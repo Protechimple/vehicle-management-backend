@@ -1,12 +1,12 @@
 const express = require('express');
 const vehicleController = require('../controllers/vehicle.controller');
-const { authenticated, requirePermission, requireAnyPermission, ASSET_LOOKUP } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireAnyPermission, ASSET_LOOKUP, requireFeature } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 const { uploadAssetCreationDocuments, uploadImportSheet } = require('../middleware/upload');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('vehicles'));
 router.param('id', validateIdParam('Vehicle not found'));
 
 router.get('/', requireAnyPermission([['VEHICLE', 'READ'], ...ASSET_LOOKUP]), vehicleController.list);

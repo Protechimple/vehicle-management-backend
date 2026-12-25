@@ -1,11 +1,11 @@
 const express = require('express');
 const externalFuelController = require('../controllers/externalFuel.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('fuel'));
 router.param('id', validateIdParam('External fuel entry not found'));
 
 router.get('/', requirePermission('FUEL', 'READ'), externalFuelController.list);

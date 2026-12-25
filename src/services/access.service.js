@@ -12,9 +12,11 @@ const {
   isDefaultAllowed,
   resolvePermissions,
 } = require('../config/permissions');
+const { withoutDisabledFeatures, isResourceEnabled } = require('../config/features');
 const { sequelize, User, UserSite, RolePermission, UserPermission } = require('../models');
 const AppError = require('../utils/AppError');
 const { recordAudit } = require('./audit.service');
+const { loadDisabledFeatures } = require('./feature.service');
 
 // ---------------------------------------------------------------------------------------------------------------------
 // What a signed-in user may do and where
@@ -32,18 +34,27 @@ function toOverrideMap(rows) {
   return new Map(rows.map((row) => [keyOf(row.resource, row.action), Boolean(row.allowed)]));
 }
 
-async function loadPermissions(user, { transaction } = {}) {
-  if (user.role === ROLES.ADMIN) return resolvePermissions({ role: ROLES.ADMIN });
+// Modules the Super Admin has switched off for the organization are taken away last, for everyone, the Admin included.
+async function loadPermissions(user, { transaction, disabledFeatures } = {}) {
+  const disabled = disabledFeatures ?? (await loadDisabledFeatures(user.tenantId, { transaction }));
+  if (user.role === ROLES.ADMIN) return withoutDisabledFeatures(resolvePermissions({ role: ROLES.ADMIN }), disabled);
   const [roleRows, userRows] = await Promise.all([
     RolePermission.findAll({ where: { tenantId: user.tenantId, role: user.role }, transaction }),
     UserPermission.findAll({ where: { userId: user.id }, transaction }),
   ]);
-  return resolvePermissions({ role: user.role, roleOverrides: toOverrideMap(roleRows), userOverrides: toOverrideMap(userRows) });
+  return withoutDisabledFeatures(
+    resolvePermissions({ role: user.role, roleOverrides: toOverrideMap(roleRows), userOverrides: toOverrideMap(userRows) }),
+    disabled
+  );
 }
 
-async function loadAccess(user, options) {
-  const [siteIds, permissions] = await Promise.all([loadSiteIds(user, options), loadPermissions(user, options)]);
-  return { siteIds, permissions };
+async function loadAccess(user, options = {}) {
+  const disabledFeatures = await loadDisabledFeatures(user.tenantId, options);
+  const [siteIds, permissions] = await Promise.all([
+    loadSiteIds(user, options),
+    loadPermissions(user, { ...options, disabledFeatures }),
+  ]);
+  return { siteIds, permissions, disabledFeatures };
 }
 
 // The form the browser keeps: the sites as a list and the permissions as "RESOURCE:ACTION" strings.
@@ -54,13 +65,14 @@ function publicAccess({ siteIds, permissions }) {
 // ---------------------------------------------------------------------------------------------------------------------
 // The Admin's access screen
 
-function catalog() {
+// Modules switched off for the organization are left out: there is nothing to give anyone on them.
+function catalog(disabledFeatures) {
   return {
     roles: SITE_ROLES.map((role) => ({ role, label: ROLE_LABELS[role] })),
     modules: ACCESS_MODULES.map((module) => ({
       key: module.key,
       label: module.label,
-      resources: module.resources.map(({ resource, label }) => ({
+      resources: module.resources.filter(({ resource }) => isResourceEnabled(disabledFeatures, resource)).map(({ resource, label }) => ({
         resource,
         label,
         viewAction: viewActionOf(resource),
@@ -74,7 +86,7 @@ function catalog() {
             defaults: Object.fromEntries(SITE_ROLES.map((role) => [role, isDefaultAllowed(role, resource, action)])),
           })),
       })),
-    })),
+    })).filter((module) => module.resources.length > 0),
   };
 }
 
@@ -121,13 +133,13 @@ function matrixFor(granted, overrides) {
 }
 
 async function getRoleAccess({ tenantId }) {
-  const rows = await RolePermission.findAll({ where: { tenantId } });
+  const [rows, disabledFeatures] = await Promise.all([RolePermission.findAll({ where: { tenantId } }), loadDisabledFeatures(tenantId)]);
   const roles = {};
   for (const role of SITE_ROLES) {
     const overrides = toOverrideMap(rows.filter((row) => row.role === role));
     roles[role] = matrixFor(resolvePermissions({ role, roleOverrides: overrides }), overrides);
   }
-  return { ...catalog(), access: roles };
+  return { ...catalog(disabledFeatures), access: roles };
 }
 
 // Saves only what differs from the built-in rule, so a later change to a default reaches every organization that
@@ -175,16 +187,17 @@ async function findMember(tenantId, userId, { transaction } = {}) {
 
 async function getUserAccess({ tenantId, userId }) {
   const user = await findMember(tenantId, userId);
-  const [roleRows, userRows] = await Promise.all([
+  const [roleRows, userRows, disabledFeatures] = await Promise.all([
     RolePermission.findAll({ where: { tenantId, role: user.role } }),
     UserPermission.findAll({ where: { userId: user.id } }),
+    loadDisabledFeatures(tenantId),
   ]);
   const roleOverrides = toOverrideMap(roleRows);
   const userOverrides = toOverrideMap(userRows);
   const roleGranted = resolvePermissions({ role: user.role, roleOverrides });
 
   return {
-    ...catalog(),
+    ...catalog(disabledFeatures),
     user: user.toPublicJSON(),
     roleAccess: matrixFor(roleGranted, roleOverrides),
     access: matrixFor(resolvePermissions({ role: user.role, roleOverrides, userOverrides }), userOverrides),

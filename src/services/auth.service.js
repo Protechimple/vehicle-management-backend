@@ -8,6 +8,8 @@ const AppError = require('../utils/AppError');
 const { requireText, requireEmail, requirePassword } = require('../utils/validation');
 const { recordAudit } = require('./audit.service');
 const { loadAccess, publicAccess } = require('./access.service');
+const { featureMap } = require('../config/features');
+const { loadDisabledFeatures } = require('./feature.service');
 
 const INVALID_CREDENTIALS = 'Invalid email or password';
 
@@ -29,13 +31,15 @@ function tokenOptionsAfterRevoke(revokedAt, now = Date.now()) {
 }
 
 async function buildSession(user, tenant, tokenOptions) {
-  const access = publicAccess(await loadAccess(user));
+  const loaded = await loadAccess(user);
+  const access = publicAccess(loaded);
   return {
     token: issueToken(user, tokenOptions),
     user: { ...user.toPublicJSON(), ...access, siteId: access.siteIds?.length === 1 ? access.siteIds[0] : null },
     organization: {
       tenantId: tenant.tenantId,
       organizationName: tenant.organizationName,
+      features: featureMap(loaded.disabledFeatures),
     },
   };
 }
@@ -185,7 +189,11 @@ async function updateOwnProfile({ tenantId, userId, name, email, organizationNam
   const safeUser = await User.findByPk(user.id);
   return {
     user: safeUser.toPublicJSON(),
-    organization: { tenantId: tenant.tenantId, organizationName: tenant.organizationName },
+    organization: {
+      tenantId: tenant.tenantId,
+      organizationName: tenant.organizationName,
+      features: featureMap(await loadDisabledFeatures(tenant.tenantId)),
+    },
   };
 }
 
