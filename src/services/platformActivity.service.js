@@ -30,6 +30,7 @@ const PLATFORM_ACTIONS = [
   'ORGANIZATION_UPDATED',
   'ORGANIZATION_SUSPENDED',
   'ORGANIZATION_ACTIVATED',
+  'ORGANIZATION_MODULES_UPDATED',
   'ADMIN_PASSWORD_RESET',
 ];
 
@@ -47,6 +48,7 @@ const ACTION_LABELS = {
   ORGANIZATION_UPDATED: 'Updated the organization details',
   ORGANIZATION_SUSPENDED: 'Suspended the organization',
   ORGANIZATION_ACTIVATED: 'Activated the organization',
+  ORGANIZATION_MODULES_UPDATED: 'Changed the organization’s modules',
   PROFILE_UPDATED: 'Updated own profile',
   PASSWORD_CHANGED: 'Changed own password',
   PASSWORD_RESET: 'Reset password by email link',

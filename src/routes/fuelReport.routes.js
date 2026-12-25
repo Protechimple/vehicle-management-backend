@@ -1,10 +1,10 @@
 const express = require('express');
 const fuelReportController = require('../controllers/fuelReport.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature } = require('../middleware/authorize');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('fuel'));
 
 router.get('/site-register', requirePermission('REPORTS', 'VIEW'), fuelReportController.siteRegister);
 

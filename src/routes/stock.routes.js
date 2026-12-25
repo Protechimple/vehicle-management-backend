@@ -1,10 +1,10 @@
 const express = require('express');
 const stockController = require('../controllers/stock.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature } = require('../middleware/authorize');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('inventory'));
 
 router.get('/balances', requirePermission('STOCK', 'READ'), stockController.balances);
 

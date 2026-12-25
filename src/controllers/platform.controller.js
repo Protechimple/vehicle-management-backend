@@ -1,5 +1,6 @@
 const platformService = require('../services/platform.service');
 const platformActivityService = require('../services/platformActivity.service');
+const featureService = require('../services/feature.service');
 
 function actor(req) {
   return { id: req.platformAuth.adminId, email: req.platformAuth.email };
@@ -84,7 +85,31 @@ async function resetAdminPassword(req, res) {
   res.status(200).json({ data, message: 'Admin password reset. They must change it at next sign-in.' });
 }
 
+async function featureOverview(_req, res) {
+  const data = await platformService.featureOverview();
+  res.status(200).json({ data, message: 'Modules retrieved' });
+}
+
+async function getTenantFeatures(req, res) {
+  const tenant = await platformService.findTenant(req.params.tenantId);
+  const data = await featureService.describeTenantFeatures(tenant.tenantId);
+  res.status(200).json({ data, message: 'Modules retrieved' });
+}
+
+async function updateTenantFeatures(req, res) {
+  const tenant = await platformService.findTenant(req.params.tenantId);
+  const data = await featureService.updateTenantFeatures({
+    platformAdmin: actor(req),
+    tenantId: tenant.tenantId,
+    payload: req.body ?? {},
+  });
+  res.status(200).json({ data, message: 'Modules updated. Users of this organization see the change within a few minutes.' });
+}
+
 module.exports = {
+  featureOverview,
+  getTenantFeatures,
+  updateTenantFeatures,
   logIn,
   logOut,
   changeOwnPassword,

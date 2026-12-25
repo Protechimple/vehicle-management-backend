@@ -1,11 +1,11 @@
 const express = require('express');
 const batteryController = require('../controllers/battery.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('batteries'));
 router.param('id', validateIdParam('Battery not found'));
 
 router.get('/', requirePermission('BATTERY', 'READ'), batteryController.list);

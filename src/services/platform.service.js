@@ -15,6 +15,8 @@ const { recordAudit } = require('./audit.service');
 const { createTenantWithAdmin, readOrganizationInput, platformActor } = require('./tenant.service');
 const { tenantActivitySummary, lastActivityByTenant, lastPasswordChangeByUser } = require('./platformActivity.service');
 const { tokenOptionsAfterRevoke } = require('./auth.service');
+const { catalog: featureCatalog, disabledFeaturesByTenant } = require('./feature.service');
+const { featureMap } = require('../config/features');
 
 const INVALID_CREDENTIALS = 'Invalid email or password';
 const ABSENT_ACCOUNT_HASH = bcrypt.hashSync(crypto.randomBytes(32).toString('hex'), env.bcryptSaltRounds);
@@ -294,7 +296,26 @@ async function resetAdminPassword({ platformAdmin, tenantId, password }) {
   return getTenant({ tenantId });
 }
 
+// Every organization with its modules, for the Feature flags screen.
+async function featureOverview() {
+  const tenants = await Tenant.findAll({
+    attributes: ['tenantId', 'organizationName', 'status'],
+    order: [['organizationName', 'ASC']],
+  });
+  const disabled = await disabledFeaturesByTenant(tenants.map((tenant) => tenant.tenantId));
+  return {
+    modules: featureCatalog(),
+    tenants: tenants.map((tenant) => ({
+      tenantId: tenant.tenantId,
+      organizationName: tenant.organizationName,
+      status: tenant.status,
+      features: featureMap(disabled.get(tenant.tenantId)),
+    })),
+  };
+}
+
 module.exports = {
+  featureOverview,
   findTenant,
   logIn,
   changeOwnPassword,

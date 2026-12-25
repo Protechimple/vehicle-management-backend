@@ -1,12 +1,12 @@
 const express = require('express');
 const machineryController = require('../controllers/machinery.controller');
-const { authenticated, requirePermission, requireAnyPermission, ASSET_LOOKUP } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireAnyPermission, ASSET_LOOKUP, requireFeature } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 const { uploadAssetCreationDocuments, uploadImportSheet } = require('../middleware/upload');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('machinery'));
 router.param('id', validateIdParam('Machinery not found'));
 
 router.get('/', requireAnyPermission([['MACHINERY', 'READ'], ...ASSET_LOOKUP]), machineryController.list);

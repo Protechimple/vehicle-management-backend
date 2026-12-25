@@ -1,6 +1,6 @@
 const express = require('express');
 const adblueController = require('../controllers/adblue.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 
 const purchases = express.Router();
@@ -21,7 +21,7 @@ fillings.delete('/:id', requirePermission('ADBLUE', 'DELETE'), adblueController.
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('adblue'));
 router.get('/overview', requirePermission('ADBLUE', 'READ'), adblueController.overview);
 router.get('/reports', requirePermission('ADBLUE', 'READ'), adblueController.reports);
 router.use('/purchases', purchases);

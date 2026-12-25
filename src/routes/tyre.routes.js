@@ -1,6 +1,6 @@
 const express = require('express');
 const tyreController = require('../controllers/tyre.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature, assetTypeParam } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 
 const TYRE_NOT_FOUND = Object.freeze({
@@ -11,7 +11,8 @@ const TYRE_NOT_FOUND = Object.freeze({
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('tyres'));
+router.param('assetType', assetTypeParam);
 router.param('id', validateIdParam((req) => TYRE_NOT_FOUND[req.path.split('/')[1]]));
 
 const can = (action) => requirePermission('TYRE', action);

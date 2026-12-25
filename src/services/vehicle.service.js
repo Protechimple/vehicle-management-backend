@@ -33,6 +33,12 @@ const {
   DOC_TYPE_PAYLOAD_KEYS,
 } = require('./complianceDocument.service');
 const { getMandatoryDocTypes, createDocumentsForNewAsset } = require('./assetDocument.service');
+const { isFeatureEnabled } = require('../config/features');
+
+// Compliance details sent with a vehicle or machine are ignored while Compliance is switched off for the organization.
+function complianceOf(payload, auth) {
+  return isFeatureEnabled(auth?.disabledFeatures, 'compliance') ? payload.compliance : undefined;
+}
 
 const repo = createTenantScopedRepository(Vehicle);
 
@@ -353,7 +359,7 @@ function validateVehicleCandidate(payload, auth) {
 
   const compliance = {};
   for (const [docType, key] of Object.entries(DOC_TYPE_PAYLOAD_KEYS)) {
-    const raw = payload.compliance?.[key];
+    const raw = complianceOf(payload, auth)?.[key];
     if (!isDocEntered(docType, raw)) continue;
     if (attempt(`compliance.${key}`, () => readComplianceInput(docType, raw))) compliance[key] = raw;
   }
@@ -426,7 +432,7 @@ async function createVehicle({ tenantId, auth, actingUserId, payload, files }) {
   if (ownSiteId !== null) siteInput.currentSiteId = ownSiteId;
   const meterInput = readMeterInputForCreate(payload, baseInput.type);
   const input = { ...baseInput, ...siteInput, ...meterInput };
-  const compliance = parseComplianceField(payload.compliance);
+  const compliance = parseComplianceField(complianceOf(payload, auth));
 
   assertMandatoryDocuments(files);
   await assertRegistrationNumberAvailable({ value: input.registrationNumber });
@@ -469,7 +475,7 @@ async function updateVehicle({ tenantId, auth, actingUserId, id, payload }) {
   if (siteInput.currentSiteId != null && siteInput.currentSiteId !== vehicle.currentSiteId) {
     await assertSiteAssignable(tenantId, siteInput.currentSiteId);
   }
-  const compliance = parseComplianceField(payload.compliance);
+  const compliance = parseComplianceField(complianceOf(payload, auth));
 
   const updated = await sequelize.transaction(async (transaction) => {
     // Re-read under a row lock so simultaneous saves see each other's site and meter changes.

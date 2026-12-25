@@ -3,6 +3,7 @@ const { QueryTypes } = require('sequelize');
 const { sequelize } = require('../models');
 const { siteFilterIds, siteSqlClause } = require('./siteAccess');
 const { can } = require('../config/permissions');
+const { isAssetTypeEnabled } = require('../config/features');
 const { todayDateOnly, roundMoney, roundQuantity } = require('./fuelCommon');
 const { readMonthRange, addMonths, monthsBetween, startOf } = require('./monthRange');
 
@@ -17,15 +18,17 @@ function num(value) {
   return value == null ? 0 : Number(value);
 }
 
-async function fleetSummary(tenantId, siteClause, replacements) {
-  const [vehicles] = await query(
+// A count for a module switched off for the organization is sent as zero.
+async function fleetSummary(tenantId, siteClause, replacements, auth) {
+  const zero = [{ total: 0 }];
+  const [vehicles] = !isAssetTypeEnabled(auth?.disabledFeatures, 'VEHICLE') ? zero : await query(
     `SELECT COUNT(*) AS total
        FROM vehicles
       WHERE tenant_id = :tenantId AND status = 'active'${siteClause('current_site_id')}`,
     replacements
   );
 
-  const [machinery] = await query(
+  const [machinery] = !isAssetTypeEnabled(auth?.disabledFeatures, 'MACHINERY') ? zero : await query(
     `SELECT COUNT(*) AS total
        FROM machinery
       WHERE tenant_id = :tenantId AND status = 'active'${siteClause('current_site_id')}`,
@@ -160,7 +163,7 @@ async function getSummary({ tenantId, auth, query }) {
     period: { today: todayDateOnly() },
     scope: scopeOf(siteIds),
     visible: visibility(auth),
-    fleet: await fleetSummary(tenantId, siteClause, replacements),
+    fleet: await fleetSummary(tenantId, siteClause, replacements, auth),
   };
 }
 
@@ -183,7 +186,7 @@ async function getFleet({ tenantId, auth, query }) {
 
   return {
     scope: scopeOf(siteIds),
-    fleet: await fleetSummary(tenantId, siteClause, replacements),
+    fleet: await fleetSummary(tenantId, siteClause, replacements, auth),
   };
 }
 

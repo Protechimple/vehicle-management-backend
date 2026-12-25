@@ -1,11 +1,12 @@
 const express = require('express');
 const assetDocumentController = require('../controllers/assetDocument.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, assetTypeParam } = require('../middleware/authorize');
 const { uploadSingleDocument } = require('../middleware/upload');
 
 const router = express.Router();
 
 router.use(authenticated);
+router.param('assetType', assetTypeParam);
 
 router.get('/:assetType/:assetId', requirePermission('DOCUMENT', 'READ'), assetDocumentController.list);
 

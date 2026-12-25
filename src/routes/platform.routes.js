@@ -24,4 +24,9 @@ router.put('/tenants/:tenantId', platformController.updateTenant);
 router.patch('/tenants/:tenantId/status', platformController.setTenantStatus);
 router.put('/tenants/:tenantId/admin-password', accountChangeLimiter, platformController.resetAdminPassword);
 
+// Which modules each organization may use.
+router.get('/features', platformController.featureOverview);
+router.get('/tenants/:tenantId/features', platformController.getTenantFeatures);
+router.put('/tenants/:tenantId/features', platformController.updateTenantFeatures);
+
 module.exports = router;

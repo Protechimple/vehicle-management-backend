@@ -1,4 +1,5 @@
 const authService = require('../services/auth.service');
+const { featureMap } = require('../config/features');
 
 async function logIn(req, res) {
   const { email, password } = req.body ?? {};
@@ -14,7 +15,7 @@ async function logOut(req, res) {
 }
 
 async function me(req, res) {
-  const { userId, email, name, role, siteId, siteIds, managerId, permissions, mustChangePassword, tenantId, organizationName } =
+  const { userId, email, name, role, siteId, siteIds, managerId, permissions, mustChangePassword, tenantId, organizationName, disabledFeatures } =
     req.auth;
 
   res.status(200).json({
@@ -30,7 +31,7 @@ async function me(req, res) {
         permissions: [...permissions].sort(),
         mustChangePassword,
       },
-      organization: { tenantId, organizationName },
+      organization: { tenantId, organizationName, features: featureMap(disabledFeatures) },
     },
     message: 'Profile retrieved',
   });

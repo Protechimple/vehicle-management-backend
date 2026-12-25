@@ -1,11 +1,11 @@
 const express = require('express');
 const stockTransferController = require('../controllers/stockTransfer.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('inventory'));
 router.param('id', validateIdParam('Stock transfer not found'));
 
 router.get('/', requirePermission('STOCK_TRANSFER', 'READ'), stockTransferController.list);

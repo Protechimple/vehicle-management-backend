@@ -12,6 +12,7 @@ const { createTenantScopedRepository } = require('./tenantScopedRepository');
 const { recordArchive, recordAudit, recordCreate, recordUpdate } = require('./audit.service');
 const { scopeToSite, assertSiteAllowed, allowedSiteIds, siteFilterIds, siteCondition } = require('./siteAccess');
 const { resolveAsset, ASSET_TYPES } = require('./asset.service');
+const { isAssetTypeEnabled } = require('../config/features');
 const { roundMoney, optionalDateFilter } = require('./fuelCommon');
 const { AUDIT_ENTITY_FOR_ASSET, meterFields, lockAsset } = require('./assetMeter.service');
 
@@ -237,9 +238,11 @@ async function getMaintenance({ tenantId, auth, id }) {
 async function getPreventiveSchedule({ tenantId, auth }) {
   const assetWhere = scopeToSite({ tenantId, status: 'active' }, auth);
 
+  // Vehicles or machinery switched off for the organization have no schedule to show.
+  const enabled = (assetType) => isAssetTypeEnabled(auth?.disabledFeatures, assetType);
   const [vehicles, machines, openWork] = await Promise.all([
-    Vehicle.findAll({ where: assetWhere }),
-    Machinery.findAll({ where: assetWhere }),
+    enabled(ASSET_TYPES.VEHICLE) ? Vehicle.findAll({ where: assetWhere }) : [],
+    enabled(ASSET_TYPES.MACHINERY) ? Machinery.findAll({ where: assetWhere }) : [],
     Maintenance.findAll({
       where: scopeToSite({ tenantId, type: 'preventive', status: 'active', stage: { [Op.ne]: 'resolved' } }, auth, 'siteId'),
       attributes: ['id', 'assetType', 'assetId', 'stage'],
@@ -312,6 +315,9 @@ async function listPreventiveSchedule({ tenantId, auth, query }) {
   if (!assetType) throw AppError.badRequest('Asset type is required');
   const view = parseEnumFilter(query.view, SCHEDULE_VIEWS, 'View') ?? 'attention';
   const { page, limit, offset } = parseListQuery(query, { sortableFields: [], defaultSort: 'id:asc' });
+  if (!isAssetTypeEnabled(auth?.disabledFeatures, assetType)) {
+    return { ...buildListResponse([], { page, limit, total: 0 }), dueSoonThreshold: DUE_SOON_THRESHOLD };
+  }
 
   const { model, remaining, dueSoon } = SCHEDULE_SQL[assetType];
   const conditions = [scopeToSite({ tenantId, status: 'active' }, auth), sequelize.literal(`(${remaining}) IS NOT NULL`)];
@@ -349,6 +355,7 @@ async function getDashboardSummary({ tenantId, auth, siteId: requestedSiteId = n
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
   const scheduleCounts = (assetType) => {
+    if (!isAssetTypeEnabled(auth?.disabledFeatures, assetType)) return Promise.resolve([0, 0]);
     const { model, remaining, dueSoon } = SCHEDULE_SQL[assetType];
     const count = (condition) => model.count({ where: { [Op.and]: [assetWhere, sequelize.literal(`(${remaining}) IS NOT NULL`), sequelize.literal(condition)] } });
     return Promise.all([count(`(${remaining}) <= 0`), count(`(${remaining}) > 0 AND (${remaining}) <= (${dueSoon})`)]);

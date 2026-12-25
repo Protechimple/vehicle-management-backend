@@ -59,10 +59,13 @@ const CentringEntryLine = require('./CentringEntryLine');
 const UserSite = require('./UserSite');
 const RolePermission = require('./RolePermission');
 const UserPermission = require('./UserPermission');
+const TenantFeature = require('./TenantFeature');
 const { ASSET_TYPES, registerAssetModel } = require('../services/asset.service');
 
 Tenant.hasMany(User, { foreignKey: 'tenantId', as: 'users' });
 User.belongsTo(Tenant, { foreignKey: 'tenantId', as: 'tenant' });
+
+Tenant.hasMany(TenantFeature, { foreignKey: 'tenantId', as: 'features', onDelete: 'CASCADE' });
 
 Tenant.hasMany(AuditLog, { foreignKey: 'tenantId', as: 'auditLogs' });
 AuditLog.belongsTo(Tenant, { foreignKey: 'tenantId', as: 'tenant' });
@@ -371,4 +374,5 @@ module.exports = {
   UserSite,
   RolePermission,
   UserPermission,
+  TenantFeature,
 };

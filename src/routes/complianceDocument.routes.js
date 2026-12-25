@@ -1,10 +1,11 @@
 const express = require('express');
 const complianceController = require('../controllers/complianceDocument.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature, assetTypeParam } = require('../middleware/authorize');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('compliance'));
+router.param('assetType', assetTypeParam);
 
 router.get('/', requirePermission('COMPLIANCE', 'READ'), complianceController.listAll);
 

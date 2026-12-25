@@ -1,11 +1,11 @@
 const express = require('express');
 const unitOfMeasureController = require('../controllers/unitOfMeasure.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('inventory'));
 router.param('id', validateIdParam('Unit of measure not found'));
 
 router.get('/', requirePermission('UOM', 'READ'), unitOfMeasureController.list);

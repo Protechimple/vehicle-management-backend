@@ -1,11 +1,11 @@
 const express = require('express');
 const fuelCollectionController = require('../controllers/fuelCollection.controller');
-const { authenticated, requirePermission } = require('../middleware/authorize');
+const { authenticated, requirePermission, requireFeature } = require('../middleware/authorize');
 const { validateIdParam } = require('../middleware/idParam');
 
 const router = express.Router();
 
-router.use(authenticated);
+router.use(authenticated, requireFeature('fuel'));
 router.param('id', validateIdParam('Fuel collection not found'));
 
 router.get('/', requirePermission('FUEL_COLLECTION', 'READ'), fuelCollectionController.list);
